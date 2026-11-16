@@ -126,7 +126,7 @@ export async function getUserDetail(userId) {
 			u."guideDismissedAt", u."guideCompletedAt", u."twoFactorEnabled", u."twoFactorEnabledAt",
 			c."companyName", c."companyType", c.street, c."postalCode", c.city, c.country,
 			c."taxNumber", c."vatId", c.email AS "companyEmail", c."vatMode", c."uvaPeriod",
-			c."uvaTaxPointMethod", c.iban, c.experimental, c."extractionModel",
+			c."uvaTaxPointMethod", c.iban, c."featureFlags"::text[] AS "featureFlags", c."extractionModel",
 			c."createdAt" AS "companyCreatedAt",
 			s.plan, s.status, s."trialEndsAt", s."stripeCustomerId", s."stripeSubscriptionId",
 			s."billingInterval", s."currentPeriodEnd", s."cancelAtPeriodEnd", s."stripeSyncedAt",

@@ -30,6 +30,7 @@
 	import {
 		CURRENT_TOOL_LABELS,
 		EMAIL_STATUS,
+		FEATURE_FLAG_LABELS,
 		GUIDE_STEP_LABELS,
 		INTERVAL_LABELS,
 		LEAD_SOURCE_LABELS,
@@ -196,7 +197,9 @@
 				{#if u.twoFactorEnabled}
 					<Badge tone="soft"><ShieldCheck size={13} strokeWidth={2} /> 2FA</Badge>
 				{/if}
-				{#if u.experimental}<Badge tone="ink">Experimentell</Badge>{/if}
+				{#each u.featureFlags ?? [] as flag (flag)}
+					<Badge tone="ink">{labelOf(FEATURE_FLAG_LABELS, flag)}</Badge>
+				{/each}
 				{#if u.companyRole !== 'OWNER'}<Badge tone="neutral">Mitglied</Badge>{/if}
 			</div>
 		</div>

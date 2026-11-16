@@ -104,6 +104,14 @@ export const VAT_MODE_LABELS = {
 	REGELBESTEUERT: 'Regelbesteuert'
 };
 
+/** Feature-Flags der App (`FeatureFlag`-Enum in `konta_app/prisma/schema.prisma`). */
+/** @type {Record<string, string>} */
+export const FEATURE_FLAG_LABELS = {
+	BANKING: 'Banking',
+	EXTRACTION_SETTINGS: 'Belegerkennung-Einstellungen',
+	ACCOUNT_ARCHIVE: 'Kontosicherung'
+};
+
 /** @type {Record<string, string>} */
 export const UVA_PERIOD_LABELS = {
 	MONTHLY: 'UVA monatlich',

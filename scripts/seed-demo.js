@@ -267,7 +267,7 @@ for (let index = 0; index < USER_COUNT; index += 1) {
 		city,
 		vatMode,
 		uvaPeriod: vatMode === 'REGELBESTEUERT' ? pick(['MONTHLY', 'QUARTERLY']) : null,
-		experimental: isAdmin
+		featureFlags: isAdmin ? ['BANKING', 'EXTRACTION_SETTINGS', 'ACCOUNT_ARCHIVE'] : []
 	});
 
 	const steps =
@@ -785,7 +785,7 @@ try {
 
 	await insert(
 		'companies',
-		withDefaults(rows.companies, { uvaPeriod: null, companyName: null, experimental: false })
+		withDefaults(rows.companies, { uvaPeriod: null, companyName: null, featureFlags: [] })
 	);
 	await insert('users', withDefaults(rows.users, { twoFactorEnabled: false }));
 	await insert(
