@@ -4,6 +4,7 @@
 
 import { query, queryOne } from '#lib/server/db.js';
 import { getUserEmails } from './emails.js';
+import { compedSql, statusSql } from './shared.js';
 
 export const PAGE_SIZE = 25;
 
@@ -15,7 +16,8 @@ export const PAGE_SIZE = 25;
 export const USER_FILTERS = {
 	alle: { label: 'Alle', where: 'TRUE' },
 	test: { label: 'Im Test', where: `s.status = 'TRIALING'` },
-	zahlend: { label: 'Zahlend', where: `s.status = 'ACTIVE'` },
+	zahlend: { label: 'Zahlend', where: `s.status = 'ACTIVE' AND NOT ${compedSql('s')}` },
+	freigeschaltet: { label: 'Freigeschaltet', where: compedSql('s') },
 	zahlung_offen: { label: 'Zahlung offen', where: `s.status = 'PAST_DUE'` },
 	abgelaufen: { label: 'Test abgelaufen', where: `s.status = 'TRIAL_EXPIRED'` },
 	gekuendigt: { label: 'Gekündigt', where: `s.status = 'CANCELED'` },
@@ -74,7 +76,7 @@ export async function listUsers({ search, filter, sort, page }) {
 		query(
 			`SELECT u.id, u."firstName", u."lastName", u.email, u."createdAt", u."emailVerifiedAt",
 				u."onboardingCompletedAt", u."onboardingStep", u."twoFactorEnabled",
-				c."companyName", c."vatMode", s.plan, s.status, s."trialEndsAt",
+				c."companyName", c."vatMode", s.plan, ${statusSql('s')} AS status, s."trialEndsAt",
 				activity.last_active,
 				(SELECT count(*) FROM invoices i WHERE i."companyId" = c.id AND i.source IN ('UPLOADED', 'MANUAL')) AS receipts,
 				(SELECT count(*) FROM issued_invoices ii WHERE ii."companyId" = c.id AND ii.status = 'ISSUED') AS invoices
@@ -128,7 +130,7 @@ export async function getUserDetail(userId) {
 			c."taxNumber", c."vatId", c.email AS "companyEmail", c."vatMode", c."uvaPeriod",
 			c."uvaTaxPointMethod", c.iban, c."featureFlags"::text[] AS "featureFlags", c."extractionModel",
 			c."createdAt" AS "companyCreatedAt",
-			s.plan, s.status, s."trialEndsAt", s."stripeCustomerId", s."stripeSubscriptionId",
+			s.plan, ${statusSql('s')} AS status, s."trialEndsAt", s."stripeCustomerId", s."stripeSubscriptionId",
 			s."billingInterval", s."currentPeriodEnd", s."cancelAtPeriodEnd", s."stripeSyncedAt",
 			s."lastSyncSource",
 			sv."leadSource", sv."leadSourceOther", sv."hasTaxAdvisor", sv."currentTool",

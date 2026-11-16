@@ -44,6 +44,10 @@ export const ACTION_LABELS = {
 	unlink_contact: 'Kontakt getrennt',
 	ear_sync: 'Kilometergeld synchronisiert',
 	subscription_sync: 'Abo aktualisiert',
+	// Nur aus /verwaltung des Dashboards.
+	feature_flags: 'Feature-Flags geändert',
+	plan_grant: 'Tarif freigeschaltet',
+	plan_revoke: 'Freischaltung beendet',
 	pause: 'Pausiert',
 	resume: 'Fortgesetzt',
 	end: 'Beendet',
@@ -73,6 +77,8 @@ export const SUBSCRIPTION_STATUS = {
 	TRIALING: { label: 'Test', tone: 'soft' },
 	TRIAL_EXPIRED: { label: 'Test abgelaufen', tone: 'neutral' },
 	ACTIVE: { label: 'Zahlend', tone: 'green' },
+	// Kein Wert der App: ACTIVE ohne Stripe, unter /verwaltung freigeschaltet.
+	COMPED: { label: 'Freigeschaltet', tone: 'ink' },
 	PAST_DUE: { label: 'Zahlung offen', tone: 'error' },
 	CANCELED: { label: 'Gekündigt', tone: 'neutral' }
 };

@@ -114,6 +114,20 @@ export const variables = defineEnvVars({
 			return key;
 		}
 	},
+	DATABASE_WRITE_URL: {
+		description:
+			'Optional: Postgres-Verbindung mit der Schreibrolle für /verwaltung (nur die Spalten aus dem README). Ohne Wert ist /verwaltung aus.',
+		schema: optional
+	},
+	MANAGE_EMAILS: {
+		description:
+			'Optional: kommagetrennte Admin-Adressen (Teilmenge von ADMIN_EMAILS), die unter /verwaltung Änderungen machen dürfen. Leer = niemand.',
+		schema: (value) =>
+			(value ?? '')
+				.split(',')
+				.map((entry) => entry.trim().toLowerCase())
+				.filter(Boolean)
+	},
 	KONTA_APP_URL: {
 		description: 'Optional: URL der Konta-App, z. B. https://app.konta.at',
 		schema: (value) => optional(value)?.replace(/\/+$/, '')

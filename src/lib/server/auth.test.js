@@ -56,10 +56,28 @@ describe('auth', () => {
 		expect(decryptTotpSecret(encrypted)).toBe(secret);
 		const code = new OTPAuth.TOTP({ secret: OTPAuth.Secret.fromBase32(secret) }).generate();
 		/** @type {any} */
-		const candidate = { twoFactorSecret: encrypted };
+		const candidate = { id: 'totp-basic', twoFactorSecret: encrypted };
 		expect(verifyAdminTotp(candidate, code)).toBe(true);
 		expect(verifyAdminTotp(candidate, '000000') && code !== '000000').toBe(false);
 		expect(verifyAdminTotp(candidate, 'abc')).toBe(false);
+	});
+
+	it('nimmt jeden Code nur einmal an', () => {
+		const secret = new OTPAuth.Secret({ size: 20 }).base32;
+		/** @type {any} */
+		const candidate = { id: 'totp-replay', twoFactorSecret: encryptLikeApp(secret) };
+		const totp = new OTPAuth.TOTP({ secret: OTPAuth.Secret.fromBase32(secret) });
+		const now = Date.UTC(2026, 10, 16, 12, 0, 10);
+		const code = totp.generate({ timestamp: now });
+		expect(verifyAdminTotp(candidate, code, now)).toBe(true);
+		expect(verifyAdminTotp(candidate, code, now + 5_000)).toBe(false);
+		// Der vorige Code liegt noch im Toleranzfenster, ist aber älter.
+		const previous = totp.generate({ timestamp: now - 30_000 });
+		expect(verifyAdminTotp(candidate, previous, now + 5_000)).toBe(false);
+		const next = totp.generate({ timestamp: now + 30_000 });
+		expect(verifyAdminTotp(candidate, next, now + 30_000)).toBe(true);
+		// Andere Konten haben ihren eigenen Zähler.
+		expect(verifyAdminTotp({ ...candidate, id: 'totp-other' }, code, now)).toBe(true);
 	});
 
 	it('drosselt nach zehn Versuchen', () => {

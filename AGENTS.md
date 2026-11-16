@@ -14,6 +14,14 @@ Internes Dashboard für Konta (siehe README). Liest die Datenbank der Konta-App
   (Prisma-Default), Tabellen per `@@map` (siehe `konta_app/prisma/schema.prisma`).
   Zeitstempel sind UTC ohne Zone; Tagesgrenzen über `viennaDate()` /
   `viennaDayStart()` aus `src/lib/server/db.js`.
+- **Verwaltung** (`/verwaltung`): einzige Ausnahme vom Nur-Lesen. Geschrieben
+  wird nur in `src/lib/server/manage/operations.js` über
+  `withWriteTransaction()` (eigene Rolle, eigene Verbindung pro Änderung,
+  Audit-Eintrag in derselben Transaktion), jede Änderung mit frischem
+  TOTP-Code. Neue Schreib-Operationen brauchen neue Spalten-Grants im README.
+  Nie über MCP anbieten. Freigeschaltete Abos (`status = 'ACTIVE'`,
+  `lastSyncSource = 'admin'`) zählen nie als zahlend: `payingSql()` /
+  `statusSql()` aus `queries/shared.js` verwenden.
 - **Design und Texte**: wie in der Konta-App, also Konta-Styleguide
   (`konta_app/docs/design/konta-styleguide.md`) und die Regeln aus
   `konta_app/AGENTS.md` (Abschnitte Design und Copywriting): nur
@@ -24,5 +32,5 @@ Internes Dashboard für Konta (siehe README). Liest die Datenbank der Konta-App
 - **MCP**: `/mcp` (`src/routes/mcp/+server.js`) gibt Claude per `MCP_API_KEY`
   dieselben Daten wie das Dashboard. Tools in `src/lib/server/mcp/server.js`
   sind dünne Hüllen um `src/lib/server/queries/*` und `openpanel.js`. Neue
-  Auswertungen im Dashboard dort als Tool nachziehen. Freies SQL nur über
-  `prepareSql()` + `queryUntrusted()`.
+  Auswertungen im Dashboard dort als Tool nachziehen (nur lesende). Freies SQL
+  nur über `prepareSql()` + `queryUntrusted()`.

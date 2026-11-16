@@ -224,11 +224,26 @@ export function canVerifyTwoFactor() {
 }
 
 /**
+ * Zuletzt verbrauchter TOTP-Zeitschritt pro Konto. Ein Code gilt damit nur
+ * einmal: wer einen Code mitliest (Schulter, Bildschirmfreigabe, Log), kann
+ * ihn nicht für eine zweite Anmeldung oder Änderung nachschieben. Im Speicher
+ * des Prozesses, wie die Drosselung unten.
+ *
+ * @type {Map<string, number>}
+ */
+const usedTotpSteps = new Map();
+const TOTP_PERIOD_SECONDS = 30;
+
+/**
+ * Prüft einen TOTP-Code und verbraucht ihn. Derselbe Code (und jeder ältere)
+ * wird für dieses Konto danach abgelehnt.
+ *
  * @param {AdminCandidate} candidate
  * @param {string} code
+ * @param {number} [now] Millisekunden seit Epoch, für Tests.
  * @returns {boolean}
  */
-export function verifyAdminTotp(candidate, code) {
+export function verifyAdminTotp(candidate, code, now = Date.now()) {
 	const normalized = String(code ?? '').replace(/\s+/g, '');
 	if (!/^\d{6}$/.test(normalized) || !candidate.twoFactorSecret) return false;
 	try {
@@ -238,10 +253,15 @@ export function verifyAdminTotp(candidate, code) {
 			secret: OTPAuth.Secret.fromBase32(secret),
 			algorithm: 'SHA1',
 			digits: 6,
-			period: 30,
+			period: TOTP_PERIOD_SECONDS,
+			timestamp: now,
 			window: 1
 		});
-		return delta !== null;
+		if (delta === null) return false;
+		const step = Math.floor(now / 1000 / TOTP_PERIOD_SECONDS) + delta;
+		if (step <= (usedTotpSteps.get(candidate.id) ?? -Infinity)) return false;
+		usedTotpSteps.set(candidate.id, step);
+		return true;
 	} catch (error) {
 		console.error('[auth] totp verification failed', error);
 		return false;

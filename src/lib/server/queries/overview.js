@@ -4,7 +4,7 @@
 
 import { VIENNA_TODAY, query, queryOne, viennaDate, viennaDayStart } from '#lib/server/db.js';
 import { monthlyRevenue } from '#lib/plans.js';
-import { ACTIVITY_SOURCE, dailySeries } from './shared.js';
+import { ACTIVITY_SOURCE, dailySeries, payingSql, statusSql } from './shared.js';
 
 /**
  * @typedef {Object} OverviewKpis
@@ -63,14 +63,14 @@ export async function getOverviewKpis() {
 			`SELECT
 				count(*) FILTER (WHERE status = 'TRIALING') AS trialing,
 				count(*) FILTER (WHERE status = 'TRIALING' AND "trialEndsAt" < now() AT TIME ZONE 'UTC' + interval '7 days') AS ending_soon,
-				count(*) FILTER (WHERE status IN ('ACTIVE', 'PAST_DUE')) AS paying,
+				count(*) FILTER (WHERE ${payingSql('s')}) AS paying,
 				count(*) FILTER (WHERE status = 'PAST_DUE') AS past_due
-			FROM company_subscriptions`
+			FROM company_subscriptions s`
 		),
 		query(
 			`SELECT plan, "billingInterval" AS interval, count(*) AS count
-			FROM company_subscriptions
-			WHERE status IN ('ACTIVE', 'PAST_DUE')
+			FROM company_subscriptions s
+			WHERE ${payingSql('s')}
 			GROUP BY plan, "billingInterval"`
 		),
 		queryOne(
@@ -164,7 +164,7 @@ export function getRecentSignups(limit = 8) {
 	return query(
 		`SELECT u.id, u."firstName", u."lastName", u.email, u."createdAt", u."emailVerifiedAt",
 			u."onboardingCompletedAt", u."onboardingStep",
-			c."companyName", c."vatMode", s.status, s.plan, sv."leadSource"
+			c."companyName", c."vatMode", ${statusSql('s')} AS status, s.plan, sv."leadSource"
 		FROM users u
 		JOIN companies c ON c.id = u."companyId"
 		LEFT JOIN company_subscriptions s ON s."companyId" = c.id
@@ -197,7 +197,7 @@ export async function getFunnel(days = null) {
 			)) AS first_document,
 			count(*) FILTER (WHERE EXISTS (
 				SELECT 1 FROM company_subscriptions s
-				WHERE s."companyId" = cohort."companyId" AND s.status IN ('ACTIVE', 'PAST_DUE')
+				WHERE s."companyId" = cohort."companyId" AND ${payingSql('s')}
 			)) AS paying
 		FROM cohort`,
 		[days]

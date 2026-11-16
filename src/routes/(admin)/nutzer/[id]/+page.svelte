@@ -4,6 +4,7 @@
 	import ExternalLink from '@lucide/svelte/icons/external-link';
 	import Mail from '@lucide/svelte/icons/mail';
 	import Phone from '@lucide/svelte/icons/phone';
+	import Settings from '@lucide/svelte/icons/settings';
 	import ShieldCheck from '@lucide/svelte/icons/shield-check';
 	import CircleAlert from '@lucide/svelte/icons/circle-alert';
 	import Card from '#lib/components/ui/Card.svelte';
@@ -207,6 +208,15 @@
 	<div class="flex flex-wrap gap-2 lg:justify-end">
 		<Button variant="secondary" size="sm" icon={Mail} href="mailto:{u.email}">Mail schreiben</Button
 		>
+		{#if data.canManage}
+			<Button
+				variant="secondary"
+				size="sm"
+				icon={Settings}
+				href={resolve(`/(admin)/verwaltung?firma=${encodeURIComponent(u.companyId)}`)}
+				>Verwalten</Button
+			>
+		{/if}
 		{#if data.openPanel.profileUrl}
 			<Button
 				variant="secondary"

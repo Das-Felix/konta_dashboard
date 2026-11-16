@@ -23,6 +23,44 @@ export const ACTIVITY_SOURCE = `(
 )`;
 
 /**
+ * `lastSyncSource` eines Abos, das ein Admin unter /verwaltung ohne Stripe
+ * freigeschaltet hat (Freunde, interne Teams). Die App kennt sonst nur
+ * `redirect`, `webhook` und `app`.
+ */
+export const COMPED_SOURCE = 'admin';
+
+/**
+ * Freigeschaltet: aktiv, ohne dass jemand zahlt. Zählt nie als Umsatz.
+ *
+ * @param {string} alias Alias von `company_subscriptions`
+ * @returns {string}
+ */
+export function compedSql(alias) {
+	return `(${alias}.status = 'ACTIVE' AND coalesce(${alias}."lastSyncSource", '') = '${COMPED_SOURCE}')`;
+}
+
+/**
+ * Zahlend über Stripe (inklusive offener Zahlung), ohne Freischaltungen.
+ *
+ * @param {string} alias Alias von `company_subscriptions`
+ * @returns {string}
+ */
+export function payingSql(alias) {
+	return `(${alias}.status IN ('ACTIVE', 'PAST_DUE') AND NOT ${compedSql(alias)})`;
+}
+
+/**
+ * Abo-Status für die Anzeige: wie in der App, dazu `COMPED` für
+ * Freischaltungen.
+ *
+ * @param {string} alias Alias von `company_subscriptions`
+ * @returns {string}
+ */
+export function statusSql(alias) {
+	return `CASE WHEN ${compedSql(alias)} THEN 'COMPED' ELSE ${alias}.status::text END`;
+}
+
+/**
  * @typedef {Object} DayPoint
  * @property {string} day `YYYY-MM-DD` (Wiener Kalendertag)
  * @property {number} value

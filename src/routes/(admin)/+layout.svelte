@@ -7,7 +7,7 @@
 </script>
 
 <div class="min-h-dvh bg-paper md:flex">
-	<Sidebar admin={data.admin} />
+	<Sidebar admin={data.admin} canManage={data.canManage} />
 	<main class="min-w-0 flex-1">
 		{#if navigating.to}
 			<div

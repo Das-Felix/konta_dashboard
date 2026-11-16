@@ -20,6 +20,7 @@ Gestaltung nach dem Konta-Styleguide (Tokens 1:1 aus `konta_app/src/routes/layou
 | `/mails`       | Plattform-Mails aus `email_logs`: versendet, fehlgeschlagen, übersprungen, hängende Versände, Verlauf pro Tag, Aufschlüsselung nach Typ und ein durchsuchbares Protokoll mit Filter nach Status und Typ                                                                                                                                                                                                                                                                           |
 | `/aktivitaet`  | Änderungsprotokoll über alle Unternehmen mit Vorher und Nachher, fehlgeschlagene Logins der letzten 24 Stunden                                                                                                                                                                                                                                                                                                                                                                    |
 | `/analytics`   | OpenPanel: Besucher, Sessions, Seitenaufrufe, meistbesuchte Seiten, wichtige Ereignisse, Live-Strom mit aufgelösten Kontonamen                                                                                                                                                                                                                                                                                                                                                    |
+| `/verwaltung`  | Nur für `MANAGE_EMAILS`: Feature-Flags setzen und Tarife ohne Stripe freischalten (siehe [Verwaltung](#verwaltung))                                                                                                                                                                                                                                                                                                                                                               |
 | `/landingpage` | Zweites OpenPanel-Projekt (Website): Besucher, Sessions, Absprungrate, Sessiondauer, meistbesuchte Seiten, Quellen, UTM-Quellen und Kampagnen, Länder, Geräte, Browser, Betriebssysteme                                                                                                                                                                                                                                                                                           |
 
 ## Wie die Daten zusammenkommen
@@ -27,6 +28,7 @@ Gestaltung nach dem Konta-Styleguide (Tokens 1:1 aus `konta_app/src/routes/layou
 - **Datenbank**: direkte SQL-Abfragen (`pg`) gegen das Prisma-Schema der App
   (`src/lib/server/queries/*`). Jede Verbindung läuft mit
   `default_transaction_read_only = on`, das Dashboard kann also nichts ändern.
+  Einzige Ausnahme ist `/verwaltung` mit eigener Rolle (siehe unten).
   Tage zählen nach Wiener Zeit.
 - **OpenPanel**: die App identifiziert eingeloggte Nutzer mit ihrer User-ID
   (`profileId`), serverseitige Ereignisse tragen dieselbe ID. Das Dashboard
@@ -46,6 +48,77 @@ werden gegen die Konta-Datenbank geprüft. Ist 2FA aktiv, braucht das Dashboard
 denselben `TWO_FACTOR_SECRET_KEY` wie die App. Die Session ist ein signiertes
 Cookie (14 Tage, HttpOnly, Secure, SameSite=Lax). Wer aus `ADMIN_EMAILS`
 entfernt wird, verliert den Zugang sofort.
+
+## Verwaltung
+
+Unter `/verwaltung` (unten in der Seitenleiste) gibt es zwei Änderungen:
+
+- **Feature-Flags** eines Unternehmens setzen (`companies."featureFlags"`). Die
+  Liste der Flags kommt aus dem Enum `FeatureFlag` der Datenbank, neue Flags
+  der App tauchen also von selbst auf.
+- **Tarif freischalten** für Freunde und interne Teams: Status `ACTIVE` mit
+  dem gewählten Tarif, ohne Stripe und ohne Enddatum, markiert mit
+  `lastSyncSource = 'admin'`. Das Dashboard zeigt solche Abos als
+  „Freigeschaltet“ und zählt sie nie als zahlend oder zum MRR. Beenden setzt
+  das Konto auf Test zurück (mit dem ursprünglichen Testende, meist also
+  schreibgesperrt) oder auf gekündigt, wenn es früher über Stripe gezahlt hat.
+  Konten, die gerade über Stripe zahlen, lassen sich nicht freischalten.
+  Schließt ein freigeschaltetes Konto selbst ein Abo ab, übernimmt Stripe.
+
+### Sicherheitskonzept
+
+1. **Wer:** nur Adressen in `MANAGE_EMAILS` (zusätzlich zu `ADMIN_EMAILS`).
+   Für alle anderen gibt es die Seite nicht (404), auch nicht per direktem
+   POST.
+2. **2FA ist Pflicht** und wird bei jedem Aufruf frisch aus der Datenbank
+   geprüft, nicht aus dem Session-Cookie. Wer 2FA abschaltet oder die E-Mail
+   ändert, kann sofort nichts mehr ändern.
+3. **Code pro Änderung:** jede einzelne Änderung braucht einen frischen
+   TOTP-Code. Jeder Code gilt nur einmal (auch der vom Login), ein mitgelesener
+   Code ist damit wertlos. Nach 10 falschen Codes in 15 Minuten ist die
+   Verwaltung für das Konto gesperrt. Der Code schützt nebenbei gegen CSRF,
+   zusätzlich zur Origin-Prüfung von SvelteKit.
+4. **Eigene Datenbankrolle** (`DATABASE_WRITE_URL`), die nur genau die Spalten
+   ändern darf, die die Verwaltung braucht. Keine Passwort-Hashes, keine
+   Stripe-IDs, kein Löschen, das Änderungsprotokoll nur anhängen. Der Lese-Pool
+   des restlichen Dashboards bleibt read-only.
+5. **Eine Verbindung pro Änderung:** kein Pool. Jede Änderung öffnet eine
+   eigene Verbindung, läuft in genau einer Transaktion mit kurzen Zeitlimits
+   und schließt die Verbindung danach (`src/lib/server/manage/db.js`).
+6. **Kein Überschreiben fremder Änderungen:** die Zeile wird gesperrt
+   (`FOR UPDATE`) und mit dem Stand beim Laden der Seite verglichen. Hat die
+   App, ein Stripe-Webhook oder ein zweiter Admin inzwischen etwas geändert,
+   wird nichts geschrieben.
+7. **Eingaben nur aus festen Werten:** Flags gegen das Enum, Tarife gegen
+   `START`/`KOMPLETT`.
+8. **Protokoll:** jede Änderung schreibt in derselben Transaktion einen
+   Eintrag in `company_audit_logs` (`actorType = SYSTEM`, Admin in `metadata`,
+   sichtbar unter `/aktivitaet` und in der Zeitleiste) und eine Logzeile
+   `[verwaltung]`. Ohne Protokoll keine Änderung.
+9. **Nicht über MCP:** der MCP-Endpunkt bleibt rein lesend.
+
+Grenze: Drosselung und „Code nur einmal“ liegen im Speicher des Prozesses. Das
+passt für eine Instanz. Laufen mehrere, braucht es dafür einen gemeinsamen
+Speicher.
+
+### Schreibrolle in Postgres
+
+```sql
+CREATE ROLE konta_dashboard_manage LOGIN PASSWORD '…';
+GRANT CONNECT ON DATABASE buchhaltungssoftware TO konta_dashboard_manage;
+GRANT USAGE ON SCHEMA public TO konta_dashboard_manage;
+GRANT SELECT (id, "featureFlags"), UPDATE ("featureFlags", "updatedAt")
+	ON companies TO konta_dashboard_manage;
+GRANT SELECT (id, "companyId", plan, status, "lastSyncSource", "stripeSubscriptionId", "trialEndsAt"),
+	UPDATE (plan, status, "billingInterval", "currentPeriodEnd", "cancelAtPeriodEnd",
+		"stripeSyncedAt", "lastSyncSource", "updatedAt")
+	ON company_subscriptions TO konta_dashboard_manage;
+GRANT INSERT ON company_audit_logs TO konta_dashboard_manage;
+```
+
+Dann `DATABASE_WRITE_URL` mit dieser Rolle und `MANAGE_EMAILS` setzen.
+`TWO_FACTOR_SECRET_KEY` muss gesetzt sein, und das eigene Konta-Konto braucht
+2FA.
 
 ## Einrichtung
 

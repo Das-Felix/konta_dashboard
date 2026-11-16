@@ -90,6 +90,7 @@ Regeln für Auswertungen:
 - Tage zählen nach Wiener Zeit. Zeitstempel kommen als ISO-Strings in UTC.
 - "Aktiv" heißt: Session-Aktivität, erfolgreicher Login oder ein Eintrag im Änderungsprotokoll im Zeitraum.
 - Beträge (MRR) sind netto in Euro.
+- Abo-Status COMPED heißt: von Konta ohne Stripe freigeschaltet (Freunde, interne Teams). In der Datenbank status = 'ACTIVE' und "lastSyncSource" = 'admin'. Zählt nie als zahlend oder zum MRR.
 - Ein Unternehmen (companies) hat ein Abo (company_subscriptions) und einen oder mehrere Nutzer (users).
 - Die OpenPanel-profileId ist die Konta-User-ID.
 Für Fragen, die die festen Tools nicht abdecken: erst describe_schema, dann run_sql. Spaltennamen sind camelCase und brauchen Anführungszeichen (u."createdAt").`;

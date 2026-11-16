@@ -15,15 +15,16 @@
 	import ChartLine from '@lucide/svelte/icons/chart-line';
 	import Globe from '@lucide/svelte/icons/globe';
 	import LogOut from '@lucide/svelte/icons/log-out';
+	import Settings from '@lucide/svelte/icons/settings';
 	import Menu from '@lucide/svelte/icons/menu';
 	import X from '@lucide/svelte/icons/x';
 	import wordmark from '#lib/assets/konta-wordmark.svg';
 	import Avatar from '../ui/Avatar.svelte';
 
 	/**
-	 * @type {{ admin: { name: string, email: string } }}
+	 * @type {{ admin: { name: string, email: string }, canManage: boolean }}
 	 */
-	let { admin } = $props();
+	let { admin, canManage } = $props();
 
 	const items = [
 		{ label: 'Übersicht', href: resolve('/(admin)'), icon: LayoutDashboard, exact: true },
@@ -36,6 +37,9 @@
 		{ label: 'Analytics', href: resolve('/(admin)/analytics'), icon: ChartLine },
 		{ label: 'Landingpage', href: resolve('/(admin)/landingpage'), icon: Globe }
 	];
+
+	// Nur für MANAGE_EMAILS, unten über der Fußzeile abgesetzt.
+	const manageItem = { label: 'Verwaltung', href: resolve('/(admin)/verwaltung'), icon: Settings };
 
 	let open = $state(false);
 
@@ -53,6 +57,20 @@
 		open = false;
 	});
 </script>
+
+{#snippet navLink(/** @type {{ label: string, href: string, icon: any, exact?: boolean }} */ item)}
+	{@const active = isActive(item)}
+	<a
+		href={item.href}
+		class="flex items-center gap-2.5 rounded-md px-3 py-2.5 text-sm transition-colors {active
+			? 'bg-violet-200 font-semibold text-ink'
+			: 'font-medium text-ink-700 hover:bg-violet-50 hover:text-ink'}"
+		aria-current={active ? 'page' : undefined}
+	>
+		<item.icon size={18} strokeWidth={1.75} class="shrink-0" />
+		{item.label}
+	</a>
+{/snippet}
 
 <!-- Mobile Kopfzeile -->
 <div
@@ -87,19 +105,15 @@
 
 	<nav class="flex-1 overflow-y-auto px-3 pt-[30px]" aria-label="Hauptnavigation">
 		{#each items as item (item.href)}
-			{@const active = isActive(item)}
-			<a
-				href={item.href}
-				class="flex items-center gap-2.5 rounded-md px-3 py-2.5 text-sm transition-colors {active
-					? 'bg-violet-200 font-semibold text-ink'
-					: 'font-medium text-ink-700 hover:bg-violet-50 hover:text-ink'}"
-				aria-current={active ? 'page' : undefined}
-			>
-				<item.icon size={18} strokeWidth={1.75} class="shrink-0" />
-				{item.label}
-			</a>
+			{@render navLink(item)}
 		{/each}
 	</nav>
+
+	{#if canManage}
+		<div class="px-3 pb-3">
+			{@render navLink(manageItem)}
+		</div>
+	{/if}
 
 	<div class="flex items-center gap-2.5 border-t border-ink-100 px-4 py-4">
 		<Avatar

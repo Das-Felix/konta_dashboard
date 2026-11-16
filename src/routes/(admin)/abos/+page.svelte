@@ -26,6 +26,7 @@
 	// Status-Farben nach App-Regel: bezahlt grün, laufend violett, Fehler rot, Rest neutral.
 	const STATUS_COLORS = {
 		ACTIVE: 'var(--green)',
+		COMPED: 'var(--ink)',
 		TRIALING: 'var(--violet-700)',
 		PAST_DUE: 'var(--error)',
 		TRIAL_EXPIRED: 'var(--ink-200)',
@@ -35,6 +36,7 @@
 	/** @type {Record<string, string>} */
 	const STATUS_FILTER = {
 		ACTIVE: 'zahlend',
+		COMPED: 'freigeschaltet',
 		TRIALING: 'test',
 		PAST_DUE: 'zahlung_offen',
 		TRIAL_EXPIRED: 'abgelaufen',

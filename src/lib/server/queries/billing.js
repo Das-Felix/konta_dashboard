@@ -4,25 +4,28 @@
 
 import { query, queryOne, viennaDayStart } from '#lib/server/db.js';
 import { monthlyRevenue } from '#lib/plans.js';
+import { compedSql, payingSql, statusSql } from './shared.js';
 
 /**
  * Status, Tarife und MRR.
  */
 export async function getBillingSummary() {
 	const [byStatus, paying, conversion] = await Promise.all([
-		query(`SELECT status, count(*) AS value FROM company_subscriptions GROUP BY 1`),
+		query(
+			`SELECT ${statusSql('s')} AS status, count(*) AS value FROM company_subscriptions s GROUP BY 1`
+		),
 		query(
 			`SELECT plan, "billingInterval" AS interval, count(*) AS value,
 				count(*) FILTER (WHERE "cancelAtPeriodEnd") AS canceling
-			FROM company_subscriptions WHERE status IN ('ACTIVE', 'PAST_DUE')
+			FROM company_subscriptions s WHERE ${payingSql('s')}
 			GROUP BY 1, 2`
 		),
 		// Konvertierung: alle Tests, die schon geendet haben.
 		queryOne(
 			`SELECT count(*) AS ended,
-				count(*) FILTER (WHERE status IN ('ACTIVE', 'PAST_DUE', 'CANCELED')) AS converted
-			FROM company_subscriptions
-			WHERE "trialEndsAt" < now() AT TIME ZONE 'UTC'`
+				count(*) FILTER (WHERE s.status IN ('ACTIVE', 'PAST_DUE', 'CANCELED') AND NOT ${compedSql('s')}) AS converted
+			FROM company_subscriptions s
+			WHERE s."trialEndsAt" < now() AT TIME ZONE 'UTC'`
 		)
 	]);
 
@@ -105,7 +108,7 @@ export async function getRecentConversions(days = 30) {
 		JOIN LATERAL (
 			SELECT * FROM users WHERE "companyId" = c.id ORDER BY "createdAt" LIMIT 1
 		) u ON TRUE
-		WHERE s.status = 'ACTIVE'
+		WHERE s.status = 'ACTIVE' AND NOT ${compedSql('s')}
 			AND coalesce(s."stripeSyncedAt", s."updatedAt") >= ${viennaDayStart(0)} - ($1::int - 1) * interval '1 day'
 		ORDER BY converted_at DESC
 		LIMIT 20`,
