@@ -128,6 +128,42 @@ export const variables = defineEnvVars({
 				.map((entry) => entry.trim().toLowerCase())
 				.filter(Boolean)
 	},
+	LETTERMINT_API_TOKEN: {
+		description:
+			'Optional: Projekt-Token von Lettermint für /rundmail. Ohne Wert ist /rundmail nicht eingerichtet.',
+		schema: optional
+	},
+	LETTERMINT_BROADCAST_ROUTE: {
+		description: 'Optional: Slug der Broadcast-Route in Lettermint. Standard: broadcast',
+		schema: (value) => {
+			const route = optional(value) ?? 'broadcast';
+			if (!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(route)) {
+				throw new Error('LETTERMINT_BROADCAST_ROUTE ist kein gültiger Slug.');
+			}
+			return route;
+		}
+	},
+	BROADCAST_FROM: {
+		description:
+			'Optional: Absender von Rundmails, z. B. "Konta <hallo@konta.at>". Pflicht für /rundmail.',
+		schema: (value) => {
+			const from = optional(value);
+			if (from && (!/@/.test(from) || /[\r\n]/.test(from))) {
+				throw new Error('BROADCAST_FROM ist keine gültige Absenderadresse.');
+			}
+			return from;
+		}
+	},
+	BROADCAST_REPLY_TO: {
+		description: 'Optional: Antwortadresse für Rundmails.',
+		schema: (value) => {
+			const replyTo = optional(value);
+			if (replyTo && (!/@/.test(replyTo) || /[\r\n]/.test(replyTo))) {
+				throw new Error('BROADCAST_REPLY_TO ist keine gültige Adresse.');
+			}
+			return replyTo;
+		}
+	},
 	KONTA_APP_URL: {
 		description: 'Optional: URL der Konta-App, z. B. https://app.konta.at',
 		schema: (value) => optional(value)?.replace(/\/+$/, '')

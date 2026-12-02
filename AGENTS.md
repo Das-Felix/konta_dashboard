@@ -22,6 +22,13 @@ Internes Dashboard für Konta (siehe README). Liest die Datenbank der Konta-App
   Nie über MCP anbieten. Freigeschaltete Abos (`status = 'ACTIVE'`,
   `lastSyncSource = 'admin'`) zählen nie als zahlend: `payingSql()` /
   `statusSql()` aus `queries/shared.js` verwenden.
+- **Rundmail** (`/rundmail`): gleicher Zugang wie `/verwaltung`, Versand über
+  Lettermint (`src/lib/server/lettermint.js`). Schreiben nur `sendBroadcast()`
+  in `operations.js` (Zeilen in `email_logs` vor dem Versand, Typ
+  `broadcast`). Empfänger kommen als IDs, Adressen liest der Server selbst.
+  Filter und Rendering sind reine Module in `src/lib/broadcast/`, geteilt von
+  Vorschau und Versand. Fremdes HTML nur im `<iframe sandbox="">`, nie
+  `{@html}`.
 - **Design und Texte**: wie in der Konta-App, also Konta-Styleguide
   (`konta_app/docs/design/konta-styleguide.md`) und die Regeln aus
   `konta_app/AGENTS.md` (Abschnitte Design und Copywriting): nur

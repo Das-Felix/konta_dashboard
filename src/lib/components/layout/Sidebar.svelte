@@ -16,6 +16,7 @@
 	import Globe from '@lucide/svelte/icons/globe';
 	import LogOut from '@lucide/svelte/icons/log-out';
 	import Settings from '@lucide/svelte/icons/settings';
+	import Megaphone from '@lucide/svelte/icons/megaphone';
 	import Menu from '@lucide/svelte/icons/menu';
 	import X from '@lucide/svelte/icons/x';
 	import wordmark from '#lib/assets/konta-wordmark.svg';
@@ -39,7 +40,10 @@
 	];
 
 	// Nur für MANAGE_EMAILS, unten über der Fußzeile abgesetzt.
-	const manageItem = { label: 'Verwaltung', href: resolve('/(admin)/verwaltung'), icon: Settings };
+	const manageItems = [
+		{ label: 'Rundmail', href: resolve('/(admin)/rundmail'), icon: Megaphone },
+		{ label: 'Verwaltung', href: resolve('/(admin)/verwaltung'), icon: Settings }
+	];
 
 	let open = $state(false);
 
@@ -111,7 +115,9 @@
 
 	{#if canManage}
 		<div class="px-3 pb-3">
-			{@render navLink(manageItem)}
+			{#each manageItems as item (item.href)}
+				{@render navLink(item)}
+			{/each}
 		</div>
 	{/if}
 

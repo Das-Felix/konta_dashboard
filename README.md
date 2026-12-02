@@ -20,6 +20,7 @@ Gestaltung nach dem Konta-Styleguide (Tokens 1:1 aus `konta_app/src/routes/layou
 | `/mails`       | Plattform-Mails aus `email_logs`: versendet, fehlgeschlagen, übersprungen, hängende Versände, Verlauf pro Tag, Aufschlüsselung nach Typ und ein durchsuchbares Protokoll mit Filter nach Status und Typ                                                                                                                                                                                                                                                                           |
 | `/aktivitaet`  | Änderungsprotokoll über alle Unternehmen mit Vorher und Nachher, fehlgeschlagene Logins der letzten 24 Stunden                                                                                                                                                                                                                                                                                                                                                                    |
 | `/analytics`   | OpenPanel: Besucher, Sessions, Seitenaufrufe, meistbesuchte Seiten, wichtige Ereignisse, Live-Strom mit aufgelösten Kontonamen                                                                                                                                                                                                                                                                                                                                                    |
+| `/rundmail`    | Nur für `MANAGE_EMAILS`: Rundmails über Lettermint an ausgewählte Konten, mit Vorschau und Testmail (siehe [Rundmail](#rundmail))                                                                                                                                                                                                                                                                                                                                                 |
 | `/verwaltung`  | Nur für `MANAGE_EMAILS`: Feature-Flags setzen und Tarife ohne Stripe freischalten (siehe [Verwaltung](#verwaltung))                                                                                                                                                                                                                                                                                                                                                               |
 | `/landingpage` | Zweites OpenPanel-Projekt (Website): Besucher, Sessions, Absprungrate, Sessiondauer, meistbesuchte Seiten, Quellen, UTM-Quellen und Kampagnen, Länder, Geräte, Browser, Betriebssysteme                                                                                                                                                                                                                                                                                           |
 
@@ -114,11 +115,90 @@ GRANT SELECT (id, "companyId", plan, status, "lastSyncSource", "stripeSubscripti
 		"stripeSyncedAt", "lastSyncSource", "updatedAt")
 	ON company_subscriptions TO konta_dashboard_manage;
 GRANT INSERT ON company_audit_logs TO konta_dashboard_manage;
+-- Rundmail (/rundmail): Zeilen anlegen und ihren Versandstatus setzen.
+GRANT SELECT (id, "dedupeKey", status),
+	INSERT (id, "userId", "companyId", "toEmail", type, "dedupeKey", status, attempts,
+		metadata, "createdAt", "updatedAt"),
+	UPDATE (status, attempts, "messageId", error, "sentAt", "updatedAt")
+	ON email_logs TO konta_dashboard_manage;
 ```
 
 Dann `DATABASE_WRITE_URL` mit dieser Rolle und `MANAGE_EMAILS` setzen.
 `TWO_FACTOR_SECRET_KEY` muss gesetzt sein, und das eigene Konta-Konto braucht
 2FA.
+
+## Rundmail
+
+Unter `/rundmail` (unten in der Seitenleiste, wie die Verwaltung) gehen Mails
+an viele Konten auf einmal, zum Beispiel eine Aktion zu Weihnachten an alle,
+die nicht mehr im Test sind.
+
+- **Empfänger:** Gruppen nach Abo (Zahlend, Zahlung offen, Freigeschaltet,
+  Test läuft, Test abgelaufen, Gekündigt, Kein Abo) mit Vorlagen wie „Nicht
+  mehr im Test“, dazu „Nur mit Marketing-Einwilligung“ und „Nur bestätigte
+  E-Mail“ (beide standardmäßig an) und Onboarding. Ein Test mit Testende in
+  der Vergangenheit zählt als abgelaufen, Freigeschaltete nie als zahlend.
+  Einzelne Konten lassen sich aus dem Ergebnis entfernen oder über die Suche
+  dazunehmen. Die Filterlogik liegt in `src/lib/broadcast/audience.js`.
+- **Inhalt:** Betreff und Text oder HTML, Platzhalter `{{firstName}}`,
+  `{{lastName}}` und `{{companyName}}`. Im Textmodus entsteht eine einfache
+  HTML-Fassung, im HTML-Modus eine Text-Fassung (`src/lib/broadcast/render.js`,
+  dieselben Funktionen für Vorschau und Versand). Namen werden in HTML immer
+  escapt.
+- **Vorschau** für einen gewählten Empfänger, HTML in einem vollständig
+  abgeschotteten `<iframe sandbox="">` (keine Skripte, kein Same-Origin).
+- **Testmail an mich:** geht nur an die eigene Adresse, mit `[Test]` im
+  Betreff, ohne Code und ohne Eintrag in `email_logs`. Höchstens 10 in 15
+  Minuten.
+- **Versand** über die Broadcast-Route von Lettermint (`/v1/send/batch`, 100
+  Mails pro Anfrage, eine Mail pro Empfänger). Lettermint hängt dort selbst
+  einen Abmeldelink an und überspringt abgemeldete oder gesperrte Adressen.
+  Höchstens 5000 Empfänger pro Rundmail.
+
+### Sicherheitskonzept
+
+Wie bei der [Verwaltung](#sicherheitskonzept): nur `MANAGE_EMAILS` (sonst
+404), 2FA Pflicht, ein frischer TOTP-Code für jeden Versand, eigene
+Schreibrolle, eine Verbindung pro Transaktion, nicht über MCP. Dazu:
+
+1. **Empfänger nur als IDs:** das Formular schickt die Liste der User-IDs und
+   die erwartete Anzahl. Der Server liest Adressen und Namen selbst aus der
+   Datenbank. Passt die Anzahl nicht (Konto gelöscht, unbekannte ID), geht
+   nichts raus.
+2. **Erst protokollieren, dann senden:** pro Empfänger entsteht vorab in einer
+   Transaktion eine Zeile in `email_logs` (`type = 'broadcast'`, Status
+   `PENDING`, `dedupeKey = broadcast:<broadcastId>:<userId>`, Admin, Betreff
+   und Auswahl in `metadata`). Die `broadcastId` entsteht beim Laden der
+   Seite. Wird dieselbe Seite zweimal abgeschickt, gibt es keine neuen Zeilen
+   und damit keine zweite Mail. Der `dedupeKey` ist auch der Idempotency-Key
+   bei Lettermint.
+3. **Status pro Batch:** nach jeder Anfrage an Lettermint `SENT` mit
+   Message-ID oder `FAILED` mit kurzer Meldung. Angenommene Mails aus einem
+   teilweise gescheiterten Batch zählen als versendet. Nach einem Fehler, bei
+   dem weitere Anfragen sinnlos sind (Token, Drosselung, Serverfehler), wird
+   der Rest als `FAILED` markiert, ohne ihn zu versuchen. Lässt sich der
+   Status nicht speichern, stoppt der Versand und eine Logzeile
+   `BROADCAST STATUS NOT RECORDED` nennt `broadcastId` und Message-IDs.
+4. **Protokoll:** `company_audit_logs` gilt pro Unternehmen und passt nicht
+   zu einer Rundmail. Das Protokoll sind die `email_logs`-Zeilen (auch unter
+   `/mails` mit Typ „Rundmail“ und in der Zeitleiste der Konten) und eine
+   Logzeile `[verwaltung]` mit Admin, `broadcastId`, Betreff und Zahlen.
+
+Grenzen: der Inhalt der Mail wird nicht gespeichert, nur Betreff, Format und
+Auswahl. Die Drosselung der Testmails liegt wie die der Codes im Speicher des
+Prozesses (eine Instanz). Der Versand läuft innerhalb der Anfrage, bei 5000
+Empfängern also eine Weile; ein Proxy-Zeitlimit davor sollte großzügig sein.
+Bricht die Anfrage ab, zeigt „Bisherige Rundmails“ den Stand (hängende Zeilen
+erscheinen unter `/mails` als „Hängt“).
+
+### Einrichtung
+
+`LETTERMINT_API_TOKEN` (Projekt-Token), `BROADCAST_FROM` (z. B.
+`Konta <hallo@konta.at>`, Domain in Lettermint verifiziert) und optional
+`LETTERMINT_BROADCAST_ROUTE` (Slug der Broadcast-Route, Standard `broadcast`)
+und `BROADCAST_REPLY_TO`. Dazu `DATABASE_WRITE_URL`, `MANAGE_EMAILS` und
+`TWO_FACTOR_SECRET_KEY` wie für die Verwaltung und die Rechte auf
+`email_logs` unten.
 
 ## Einrichtung
 
@@ -183,6 +263,7 @@ machen. Alles nur lesend.
 | `billing`           | wie `/abos`                                                                     |
 | `usage`             | wie `/nutzung`                                                                  |
 | `emails`            | wie `/mails`                                                                    |
+| `broadcasts`        | bisherige Rundmails aus `/rundmail` (nur lesend, Versand nie über MCP)          |
 | `activity`          | wie `/aktivitaet`                                                               |
 | `app_analytics`     | wie `/analytics`, dazu Tagesreihen für frei wählbare Ereignisse                 |
 | `website_analytics` | wie `/landingpage`                                                              |

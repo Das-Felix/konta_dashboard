@@ -56,6 +56,7 @@ import {
 	getEmailTypes,
 	listEmailLogs
 } from '#lib/server/queries/emails.js';
+import { listBroadcasts } from '#lib/server/queries/broadcast.js';
 import {
 	ACTIVITY_PAGE_SIZE,
 	getAuditEntityTypes,
@@ -386,6 +387,18 @@ export function createMcpServer() {
 				pageSize: EMAIL_PAGE_SIZE
 			});
 		})
+	);
+
+	server.registerTool(
+		'broadcasts',
+		{
+			title: 'Rundmails',
+			description:
+				'Wie „Bisherige Rundmails“ unter /rundmail: Rundmails, die Admins aus dem Dashboard verschickt haben (email_logs mit type = broadcast, gruppiert nach metadata.broadcastId), neueste zuerst. Pro Rundmail Betreff, Format, Empfängerauswahl, Admin, Zeitpunkt und Anzahl pro Status. Der Inhalt der Mails wird nicht gespeichert. Nur lesend, Versand geht nur im Dashboard.',
+			inputSchema: { limit: z.number().int().min(1).max(200).default(50) },
+			annotations: READ_ONLY
+		},
+		safe(async ({ limit }) => json({ broadcasts: await listBroadcasts(limit) }))
 	);
 
 	server.registerTool(

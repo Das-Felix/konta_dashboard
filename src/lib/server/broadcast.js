@@ -1,0 +1,164 @@
+/**
+ * Rundmails (/rundmail): Zugang, Konfiguration und der Aufbau der
+ * Lettermint-Nachrichten. Geschrieben (email_logs) wird nur in
+ * `manage/operations.js`.
+ */
+
+import {
+	BROADCAST_FROM,
+	BROADCAST_REPLY_TO,
+	LETTERMINT_API_TOKEN,
+	LETTERMINT_BROADCAST_ROUTE
+} from '$app/env/private';
+import { getManageAccess } from '#lib/server/manage/access.js';
+import { createLettermintClient } from '#lib/server/lettermint.js';
+
+/** Höchstzahl Empfänger pro Rundmail. */
+export const MAX_RECIPIENTS = 5000;
+/** Mails pro Batch-Anfrage an Lettermint (API erlaubt 500). */
+export const BROADCAST_CHUNK_SIZE = 100;
+
+/** `email_logs.type` für Rundmails. */
+export const BROADCAST_TYPE = 'broadcast';
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const USER_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * @typedef {import('#lib/server/manage/access.js').ManageAccess} ManageAccess
+ * @typedef {{ from: string, replyTo: string | null, route: string, token: string }} BroadcastConfig
+ */
+
+/**
+ * Wie `getManageAccess`, dazu müssen Lettermint und Absender eingerichtet
+ * sein. 404 für alle, die nicht verwalten dürfen.
+ *
+ * @param {import('#lib/server/auth.js').AdminSession | null} admin
+ * @returns {Promise<ManageAccess>}
+ */
+export async function getBroadcastAccess(admin) {
+	const access = await getManageAccess(admin);
+	/** @type {string[]} */
+	const missing = [];
+	if (!LETTERMINT_API_TOKEN) missing.push('LETTERMINT_API_TOKEN');
+	if (!BROADCAST_FROM) missing.push('BROADCAST_FROM');
+	if (access.status === 'unconfigured') {
+		return { status: 'unconfigured', missing: [...access.missing, ...missing] };
+	}
+	if (missing.length > 0) return { status: 'unconfigured', missing };
+	return access;
+}
+
+/**
+ * @returns {BroadcastConfig}
+ */
+export function getBroadcastConfig() {
+	if (!LETTERMINT_API_TOKEN || !BROADCAST_FROM) throw new Error('Rundmail ist nicht eingerichtet.');
+	return {
+		token: LETTERMINT_API_TOKEN,
+		from: BROADCAST_FROM,
+		replyTo: BROADCAST_REPLY_TO ?? null,
+		route: LETTERMINT_BROADCAST_ROUTE
+	};
+}
+
+/**
+ * @param {BroadcastConfig} config
+ */
+export function getLettermintClient(config) {
+	return createLettermintClient({ token: config.token });
+}
+
+/**
+ * @param {string} value
+ * @returns {boolean}
+ */
+export function isBroadcastId(value) {
+	return UUID_PATTERN.test(value);
+}
+
+/**
+ * Liste der User-IDs aus dem Formular: getrimmt, ohne Duplikate, nur
+ * plausible IDs. `null`, wenn etwas nicht passt (dann wird nichts gesendet).
+ *
+ * @param {string} raw kommagetrennt
+ * @param {number} [max]
+ * @returns {string[] | null}
+ */
+export function parseUserIds(raw, max = MAX_RECIPIENTS) {
+	const ids = [
+		...new Set(
+			raw
+				.split(',')
+				.map((id) => id.trim())
+				.filter(Boolean)
+		)
+	];
+	if (ids.length > max) return null;
+	if (!ids.every((id) => USER_ID_PATTERN.test(id))) return null;
+	return ids;
+}
+
+/**
+ * `dedupeKey` und Idempotency-Key einer Rundmail-Zeile.
+ *
+ * @param {string} broadcastId
+ * @param {string} userId
+ * @returns {string}
+ */
+export function broadcastDedupeKey(broadcastId, userId) {
+	return `broadcast:${broadcastId}:${userId}`;
+}
+
+/**
+ * Eine Lettermint-Nachricht für genau einen Empfänger (nie mehrere in `to`).
+ *
+ * @param {import('#lib/broadcast/render.js').RenderedMail} mail
+ * @param {string} toEmail
+ * @param {BroadcastConfig} config
+ * @param {{ idempotencyKey?: string, metadata?: Record<string, string> }} [extra]
+ * @returns {import('#lib/server/lettermint.js').LettermintMessage}
+ */
+export function buildMessage(mail, toEmail, config, extra = {}) {
+	return {
+		from: config.from,
+		to: [toEmail],
+		subject: mail.subject,
+		route: config.route,
+		html: mail.html,
+		text: mail.text,
+		...(config.replyTo ? { reply_to: [config.replyTo] } : {}),
+		...(extra.metadata ? { metadata: extra.metadata } : {}),
+		...(extra.idempotencyKey ? { idempotency_key: extra.idempotencyKey } : {})
+	};
+}
+
+/**
+ * Einfache Drosselung im Speicher des Prozesses (eine Instanz).
+ *
+ * @param {{ limit: number, windowMs: number }} options
+ */
+export function createRateLimiter({ limit, windowMs }) {
+	/** @type {Map<string, number[]>} */
+	const hits = new Map();
+	return {
+		/**
+		 * @param {string} key
+		 * @param {number} [now]
+		 * @returns {boolean} `true`, wenn erlaubt (und gezählt).
+		 */
+		take(key, now = Date.now()) {
+			const recent = (hits.get(key) ?? []).filter((time) => time > now - windowMs);
+			if (recent.length >= limit) {
+				hits.set(key, recent);
+				return false;
+			}
+			recent.push(now);
+			hits.set(key, recent);
+			return true;
+		}
+	};
+}
+
+/** Testmails: 10 pro 15 Minuten und Admin. */
+export const testMailLimiter = createRateLimiter({ limit: 10, windowMs: 15 * 60 * 1000 });
