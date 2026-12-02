@@ -16,20 +16,23 @@
  * Unternehmen auf einmal, `company_audit_logs` passt dafür nicht. Das
  * Protokoll sind die Zeilen in `email_logs` (eine pro Empfänger, Typ
  * `broadcast`, Admin und Auswahl in `metadata`), die vor dem Versand als
- * `PENDING` angelegt werden: ohne Zeile keine Mail. Dazu die Logzeile
- * `[verwaltung]`.
+ * `PENDING` angelegt oder beansprucht werden: ohne Zeile keine Mail. Dazu
+ * die Logzeile `[verwaltung]`.
  */
 
 import { randomUUID } from 'node:crypto';
 import { COMPED_SOURCE } from '#lib/server/queries/shared.js';
-import { renderBroadcast } from '#lib/broadcast/render.js';
+import { prepareBroadcast, renderPrepared } from '#lib/broadcast/render.js';
 import {
 	BROADCAST_CHUNK_SIZE,
 	BROADCAST_TYPE,
+	MAX_BROADCAST_ATTEMPTS,
+	broadcastContentHash,
 	broadcastDedupeKey,
-	buildMessage
+	buildMessage,
+	planBroadcast
 } from '#lib/server/broadcast.js';
-import { LettermintError } from '#lib/server/lettermint.js';
+import { LettermintError, isUnknownOutcome } from '#lib/server/lettermint.js';
 import { withWriteTransaction } from './db.js';
 
 /** Fehler mit einer Meldung, die so in der Oberfläche stehen kann. */
@@ -321,29 +324,50 @@ export function revokePlan({ companyId, expected, actor }) {
 }
 
 /**
+ * @typedef {import('#lib/server/queries/broadcast.js').BroadcastRecipient} BroadcastRecipient
+ *
  * @typedef {Object} BroadcastItem
  * @property {string} logId `email_logs.id`
+ * @property {string} dedupeKey auch der Idempotency-Key bei Lettermint
+ * @property {BroadcastRecipient} recipient
+ * @property {number} attempts bisherige Versuche der Zeile
+ *
+ * @typedef {Object} ChunkItem
+ * @property {string} logId
  * @property {string} dedupeKey
- * @property {import('#lib/server/queries/broadcast.js').BroadcastRecipient} recipient
- * @property {import('#lib/broadcast/render.js').RenderedMail} mail
+ * @property {import('#lib/server/lettermint.js').LettermintMessage} message
  *
  * @typedef {Object} BroadcastOutcome
  * @property {string} logId
- * @property {'SENT' | 'FAILED'} status
+ * @property {'SENT' | 'FAILED' | 'UNKNOWN'} status `UNKNOWN` bleibt in der
+ *   Datenbank `PENDING` (mit Meldung in `error`)
  * @property {string | null} messageId
  * @property {string | null} error
- * @property {number} attempts
+ * @property {0 | 1} attempted an Lettermint übergeben (zählt in `attempts`)
  *
  * @typedef {Object} BroadcastResult
  * @property {number} total Empfänger nach der Prüfung
- * @property {number} sent an Lettermint übergeben
- * @property {number} failed
- * @property {number} skipped schon früher für diese Rundmail angelegt (doppelt abgeschickt)
+ * @property {number} sent jetzt an Lettermint übergeben
+ * @property {number} failed jetzt fehlgeschlagen oder nicht versucht
+ * @property {number} retryable davon mit Versuchen übrig (erneut sendbar)
+ * @property {number} unknown unklar, ob Lettermint sie angenommen hat (bleiben `PENDING`)
+ * @property {number} retried davon waren erneute Versuche früher fehlgeschlagener Zeilen
+ * @property {number} alreadySent schon früher verschickt, übersprungen
+ * @property {number} inProgress läuft noch oder unklar, übersprungen
+ * @property {number} exhausted fehlgeschlagen ohne Versuche übrig, übersprungen
  * @property {number} unrecorded versendet oder versucht, Status aber nicht gespeichert
  * @property {string | null} error erster Fehler, für die Anzeige
  */
 
 const GENERIC_SEND_ERROR = 'Interner Fehler beim Versand.';
+
+/** Wartezeiten vor erneuten Versuchen, wenn der Ausgang offen ist. */
+export const UNKNOWN_RETRY_DELAYS_MS = [2_000, 5_000];
+/** Höchstens so viele abgelehnte Mails pro Batch, dann wird der Rest nicht versucht. */
+export const MAX_REJECTED_PER_CHUNK = 10;
+
+export const CONTENT_CHANGED =
+	'Diese Rundmail wurde schon mit anderem Betreff oder Inhalt verschickt. Fehlgeschlagene gehen nur mit dem ursprünglichen Inhalt erneut raus. Es wurde nichts verschickt.';
 
 /**
  * Meldung für `email_logs.error`. Nur unsere eigenen Texte und die kurzen
@@ -357,9 +381,34 @@ export function broadcastErrorMessage(error) {
 }
 
 /**
+ * @param {string} value
+ * @returns {string}
+ */
+function clipError(value) {
+	return value.length > 300 ? `${value.slice(0, 299)}…` : value;
+}
+
+/**
+ * @param {string} message
+ * @returns {string}
+ */
+function unknownMessage(message) {
+	return clipError(`Unklar, ob angenommen: ${message}`);
+}
+
+/**
+ * @param {string} message
+ * @returns {string}
+ */
+function notAttemptedMessage(message) {
+	return clipError(`Nicht versucht: ${message}`);
+}
+
+/**
  * Lohnt sich nach diesem Fehler der nächste Batch? Bei falschem Token,
- * Drosselung, Serverfehlern oder unklarer Antwort nicht: der Rest wird dann
- * als fehlgeschlagen markiert, statt weiter gegen die API zu laufen.
+ * fehlenden Rechten, Drosselung oder eigenen Fehlern nicht: der Rest wird
+ * dann als fehlgeschlagen markiert, statt weiter gegen die API zu laufen.
+ * Offene Ausgänge (5xx, Zeitüberschreitung) behandelt `sendChunk` vorher.
  *
  * @param {unknown} error
  * @returns {boolean}
@@ -370,35 +419,205 @@ export function isFatalSendError(error) {
 }
 
 /**
- * Ergebnis eines Batches pro Zeile. Bei einem Fehler zählen die Mails, die
- * Lettermint vorher schon angenommen hat (`accepted`), als versendet.
+ * Welche Mails eines Batches meldet ein 409 als Konflikt? `null`, wenn die
+ * Antwort das nicht sagt.
  *
- * @param {Pick<BroadcastItem, 'logId'>[]} items
- * @param {{ results: import('#lib/server/lettermint.js').SendResult[] } | { error: unknown }} response
- * @returns {BroadcastOutcome[]}
+ * @param {LettermintError} error
+ * @param {ChunkItem[]} items
+ * @returns {Set<number> | null}
  */
-export function batchOutcomes(items, response) {
-	if ('results' in response) {
-		return items.map((item, index) => ({
-			logId: item.logId,
-			status: 'SENT',
-			messageId: response.results[index].messageId,
-			error: null,
-			attempts: 1
-		}));
+function conflictIndices(error, items) {
+	if (!error.conflicts || error.conflicts.length === 0) return null;
+	const indices = new Set();
+	for (const conflict of error.conflicts) {
+		if (conflict.index !== null && conflict.index >= 0 && conflict.index < items.length) {
+			indices.add(conflict.index);
+		} else if (conflict.key) {
+			const index = items.findIndex((item) => item.dedupeKey === conflict.key);
+			if (index >= 0) indices.add(index);
+		}
 	}
-	const accepted = new Map(
-		response.error instanceof LettermintError
-			? response.error.accepted.map((entry) => [entry.index, entry.messageId])
-			: []
-	);
-	const message = broadcastErrorMessage(response.error);
-	return items.map((item, index) => {
-		const messageId = accepted.get(index);
-		return messageId
-			? { logId: item.logId, status: 'SENT', messageId, error: null, attempts: 1 }
-			: { logId: item.logId, status: 'FAILED', messageId: null, error: message, attempts: 1 };
-	});
+	return indices.size > 0 ? indices : null;
+}
+
+/**
+ * An welcher Mail ist der Batch gescheitert? Aus Feldfehlern (`3.to`) oder,
+ * weil Lettermint der Reihe nach annimmt, die erste nach den angenommenen.
+ * `null`, wenn sich das nicht sagen lässt.
+ *
+ * @param {LettermintError} error
+ * @param {number} count Mails im Batch
+ * @param {Set<number>} accepted
+ * @returns {Map<number, string> | null} Index und Meldung
+ */
+function rejectedIndices(error, count, accepted) {
+	/** @type {Map<number, string>} */
+	const rejected = new Map();
+	for (const [field, messages] of Object.entries(error.fields)) {
+		const match = /^(\d+)(?:\.|$)/.exec(field);
+		if (!match) continue;
+		const index = Number(match[1]);
+		if (index >= count || accepted.has(index)) continue;
+		const text = `Lettermint ${error.status}: ${field}: ${messages.join(', ')}`;
+		rejected.set(index, clipError(rejected.has(index) ? `${rejected.get(index)}; ${text}` : text));
+	}
+	if (rejected.size > 0) return rejected;
+	if (!error.acceptedListed) return null;
+	for (let index = 0; index < count; index += 1) {
+		if (!accepted.has(index)) return new Map([[index, error.message]]);
+	}
+	return null;
+}
+
+/**
+ * Schickt einen Batch und wertet das Ergebnis pro Mail aus.
+ *
+ * - Angenommene Mails (auch aus einem gescheiterten Batch,
+ *   `details.accepted`) sind `SENT`.
+ * - Lehnt Lettermint eine einzelne Mail ab (422), ist nur sie `FAILED`; der
+ *   Rest geht mit denselben Keys gleich noch einmal raus. Höchstens
+ *   `maxRejected` Ablehnungen pro Batch, danach „Nicht versucht“. Lässt sich
+ *   die abgelehnte Mail nicht bestimmen, ist der Rest „Nicht versucht“.
+ * - Offener Ausgang (Zeitüberschreitung, 5xx, unlesbare 202): derselbe
+ *   Batch mit denselben Keys wird begrenzt wiederholt (Lettermint liefert für
+ *   schon angenommene Mails das ursprüngliche Ergebnis). Bleibt er offen,
+ *   sind die Mails `UNKNOWN` und `abort` ist gesetzt.
+ * - 409 (Key schon benutzt, etwa nach einem 5xx): nichts wurde verschickt.
+ *   Die genannten Mails sind `UNKNOWN`, der Rest geht noch einmal raus.
+ * - Schwere Fehler (Token, Rechte, Drosselung): alle `FAILED`, `abort` gesetzt.
+ *
+ * @param {ChunkItem[]} items
+ * @param {(messages: import('#lib/server/lettermint.js').LettermintMessage[]) => Promise<import('#lib/server/lettermint.js').SendResult[]>} sendBatch
+ * @param {{ sleep?: (ms: number) => Promise<void>, retryDelays?: number[], maxRejected?: number }} [options]
+ * @returns {Promise<{ outcomes: BroadcastOutcome[], abort: string | null, error: string | null }>}
+ */
+export async function sendChunk(
+	items,
+	sendBatch,
+	{
+		sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+		retryDelays = UNKNOWN_RETRY_DELAYS_MS,
+		maxRejected = MAX_REJECTED_PER_CHUNK
+	} = {}
+) {
+	/** @type {Map<string, BroadcastOutcome>} */
+	const outcomes = new Map();
+	/**
+	 * @param {ChunkItem} item
+	 * @param {BroadcastOutcome['status']} status
+	 * @param {{ messageId?: string, error?: string, attempted?: 0 | 1 }} [extra]
+	 */
+	const record = (item, status, { messageId, error, attempted = 1 } = {}) => {
+		outcomes.set(item.logId, {
+			logId: item.logId,
+			status,
+			messageId: messageId ?? null,
+			error: error ?? null,
+			attempted
+		});
+	};
+
+	let pending = items;
+	let retries = 0;
+	let rejectedCount = 0;
+	/** @type {string | null} */
+	let abort = null;
+	/** @type {string | null} */
+	let firstError = null;
+
+	while (pending.length > 0) {
+		/** @type {import('#lib/server/lettermint.js').SendResult[]} */
+		let results;
+		try {
+			results = await sendBatch(pending.map((item) => item.message));
+		} catch (error) {
+			if (!(error instanceof LettermintError)) {
+				console.error('[verwaltung] broadcast batch failed', error);
+			}
+			const message = broadcastErrorMessage(error);
+			firstError ??= message;
+			const lettermint = error instanceof LettermintError ? error : null;
+
+			/** @type {Set<number>} */
+			const accepted = new Set();
+			for (const entry of lettermint?.accepted ?? []) {
+				if (entry.index < 0 || entry.index >= pending.length || accepted.has(entry.index)) continue;
+				accepted.add(entry.index);
+				record(pending[entry.index], 'SENT', { messageId: entry.messageId });
+			}
+			const rest = pending.filter((_, index) => !accepted.has(index));
+
+			if (lettermint?.status === 409) {
+				const conflicts = conflictIndices(lettermint, pending);
+				if (!conflicts) {
+					for (const item of rest) record(item, 'UNKNOWN', { error: unknownMessage(message) });
+					abort = message;
+					break;
+				}
+				for (const index of conflicts) {
+					if (!accepted.has(index)) {
+						record(pending[index], 'UNKNOWN', { error: unknownMessage(message) });
+					}
+				}
+				pending = pending.filter((_, index) => !accepted.has(index) && !conflicts.has(index));
+				continue;
+			}
+
+			if (isUnknownOutcome(error)) {
+				if (retries < retryDelays.length) {
+					await sleep(retryDelays[retries]);
+					retries += 1;
+					pending = rest;
+					continue;
+				}
+				for (const item of rest) record(item, 'UNKNOWN', { error: unknownMessage(message) });
+				abort = message;
+				break;
+			}
+
+			if (!lettermint || isFatalSendError(error)) {
+				for (const item of rest) record(item, 'FAILED', { error: message });
+				abort = message;
+				break;
+			}
+
+			const rejected = rejectedIndices(lettermint, pending.length, accepted);
+			if (!rejected) {
+				for (const item of rest) {
+					record(item, 'FAILED', { error: notAttemptedMessage(message), attempted: 0 });
+				}
+				break;
+			}
+			for (const [index, text] of rejected) record(pending[index], 'FAILED', { error: text });
+			rejectedCount += rejected.size;
+			pending = pending.filter((_, index) => !accepted.has(index) && !rejected.has(index));
+			if (rejectedCount >= maxRejected && pending.length > 0) {
+				const reason = notAttemptedMessage(`${rejectedCount} Mails in diesem Batch abgelehnt.`);
+				for (const item of pending) record(item, 'FAILED', { error: reason, attempted: 0 });
+				break;
+			}
+			continue;
+		}
+		pending.forEach((item, index) => {
+			record(item, 'SENT', { messageId: results[index].messageId });
+		});
+		break;
+	}
+
+	return {
+		outcomes: items.map(
+			(item) =>
+				outcomes.get(item.logId) ?? {
+					logId: item.logId,
+					status: 'FAILED',
+					messageId: null,
+					error: notAttemptedMessage(GENERIC_SEND_ERROR),
+					attempted: 0
+				}
+		),
+		abort,
+		error: firstError
+	};
 }
 
 /**
@@ -417,7 +636,9 @@ export function chunk(list, size) {
 }
 
 /**
- * Schreibt das Ergebnis eines Batches. Nur Zeilen, die noch `PENDING` sind.
+ * Schreibt das Ergebnis eines Batches. Nur Zeilen, die noch `PENDING` sind
+ * (also von diesem Versand angelegt oder beansprucht). `UNKNOWN` bleibt
+ * `PENDING`, mit Meldung.
  *
  * @param {BroadcastOutcome[]} outcomes
  */
@@ -428,46 +649,172 @@ function recordOutcomes(outcomes) {
 			SET status = v.status::"EmailLogStatus",
 				"messageId" = v.message_id,
 				error = v.error,
-				attempts = v.attempts,
+				attempts = l.attempts + v.attempted,
 				"sentAt" = CASE WHEN v.status = 'SENT' THEN now() AT TIME ZONE 'UTC' ELSE NULL END,
 				"updatedAt" = now() AT TIME ZONE 'UTC'
 			FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::int[])
-				AS v(id, status, message_id, error, attempts)
+				AS v(id, status, message_id, error, attempted)
 			WHERE l.id = v.id AND l.status = 'PENDING'`,
 			[
 				outcomes.map((outcome) => outcome.logId),
-				outcomes.map((outcome) => outcome.status),
+				outcomes.map((outcome) => (outcome.status === 'UNKNOWN' ? 'PENDING' : outcome.status)),
 				outcomes.map((outcome) => outcome.messageId),
 				outcomes.map((outcome) => outcome.error),
-				outcomes.map((outcome) => outcome.attempts)
+				outcomes.map((outcome) => outcome.attempted)
 			]
 		);
 	});
 }
 
 /**
- * Verschickt eine Rundmail.
+ * Legt in einer Transaktion die Zeilen an bzw. beansprucht fehlgeschlagene.
  *
- * 1. Alle Mails werden vorab gerendert (ein Fehler hier schreibt nichts).
- * 2. Eine Transaktion legt pro Empfänger eine Zeile `PENDING` an. Der
- *    `dedupeKey` (`broadcast:<broadcastId>:<userId>`) ist eindeutig: wird
- *    dieselbe Rundmail zweimal abgeschickt, entstehen keine neuen Zeilen und
- *    es geht nur an Empfänger, deren Zeile gerade neu angelegt wurde.
- * 3. Versand in Batches; der `dedupeKey` ist auch der Idempotency-Key bei
- *    Lettermint.
- * 4. Nach jedem Batch eine eigene Transaktion mit `SENT` oder `FAILED`. Nach
- *    einem Fehler, bei dem weitere Batches sinnlos sind, wird der Rest als
- *    `FAILED` markiert, ohne ihn zu versuchen.
+ * Eine Advisory-Sperre pro `broadcastId` hält zwei gleichzeitige Versände
+ * derselben Rundmail auseinander. Haben schon vorhandene Zeilen dieser
+ * Rundmail einen anderen `contentHash`, wird nichts geschrieben.
+ *
+ * @param {{
+ *   broadcastId: string,
+ *   contentHash: string,
+ *   recipients: BroadcastRecipient[],
+ *   metadata: Record<string, unknown>,
+ *   maxAttempts: number
+ * }} params
+ * @returns {Promise<{ items: BroadcastItem[], plan: import('#lib/server/broadcast.js').BroadcastPlan }>}
+ */
+function claimRows({ broadcastId, contentHash, recipients, metadata, maxAttempts }) {
+	const byKey = new Map(
+		recipients.map((recipient) => [broadcastDedupeKey(broadcastId, recipient.id), recipient])
+	);
+	const keys = [...byKey.keys()];
+
+	return withWriteTransaction(async (db) => {
+		await db.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+			`konta-admin:broadcast:${broadcastId}`
+		]);
+		const hashes = await db.query(
+			`SELECT DISTINCT l.metadata->>'contentHash' AS hash
+			FROM email_logs l
+			WHERE l.type = $1 AND l.metadata->>'broadcastId' = $2`,
+			[BROADCAST_TYPE, broadcastId]
+		);
+		if (hashes.rows.some((row) => row.hash !== contentHash)) {
+			throw new ManageError(CONTENT_CHANGED);
+		}
+
+		const existing = await db.query(
+			`SELECT "dedupeKey", status::text AS status, attempts
+			FROM email_logs WHERE "dedupeKey" = ANY($1::text[])`,
+			[keys]
+		);
+		const plan = planBroadcast(
+			keys,
+			existing.rows.map((row) => ({
+				dedupeKey: String(row.dedupeKey),
+				status: String(row.status),
+				attempts: Number(row.attempts)
+			})),
+			maxAttempts
+		);
+
+		/** @type {BroadcastItem[]} */
+		const items = [];
+		if (plan.insert.length > 0) {
+			const fresh = plan.insert.map((key) => ({
+				logId: randomUUID(),
+				dedupeKey: key,
+				recipient: /** @type {BroadcastRecipient} */ (byKey.get(key))
+			}));
+			const inserted = await db.query(
+				`INSERT INTO email_logs
+					(id, "userId", "companyId", "toEmail", type, "dedupeKey", status, attempts, metadata, "createdAt", "updatedAt")
+				SELECT v.id, v.user_id, v.company_id, v.to_email, $6, v.dedupe_key, 'PENDING', 0, $7::jsonb,
+					now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC'
+				FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
+					AS v(id, user_id, company_id, to_email, dedupe_key)
+				ON CONFLICT ("dedupeKey") DO NOTHING
+				RETURNING "dedupeKey"`,
+				[
+					fresh.map((item) => item.logId),
+					fresh.map((item) => item.recipient.id),
+					fresh.map((item) => item.recipient.companyId),
+					fresh.map((item) => item.recipient.email),
+					fresh.map((item) => item.dedupeKey),
+					BROADCAST_TYPE,
+					JSON.stringify(metadata)
+				]
+			);
+			const done = new Set(inserted.rows.map((row) => String(row.dedupeKey)));
+			for (const item of fresh) if (done.has(item.dedupeKey)) items.push({ ...item, attempts: 0 });
+		}
+
+		if (plan.claim.length > 0) {
+			// Nur fehlgeschlagene Zeilen dieser Rundmail mit Versuchen übrig. Die
+			// Adresse kommt frisch aus der Datenbank (falls sie sich geändert hat).
+			const claimed = await db.query(
+				`UPDATE email_logs AS l
+				SET status = 'PENDING', error = NULL, "toEmail" = v.to_email,
+					"updatedAt" = now() AT TIME ZONE 'UTC'
+				FROM unnest($1::text[], $2::text[]) AS v(dedupe_key, to_email)
+				WHERE l."dedupeKey" = v.dedupe_key AND l.type = $3
+					AND l.status = 'FAILED' AND l.attempts < $4
+				RETURNING l.id, l."dedupeKey", l.attempts`,
+				[
+					plan.claim,
+					plan.claim.map((key) => byKey.get(key)?.email ?? null),
+					BROADCAST_TYPE,
+					maxAttempts
+				]
+			);
+			for (const row of claimed.rows) {
+				const recipient = byKey.get(String(row.dedupeKey));
+				if (!recipient) continue;
+				items.push({
+					logId: String(row.id),
+					dedupeKey: String(row.dedupeKey),
+					recipient,
+					attempts: Number(row.attempts)
+				});
+			}
+		}
+
+		// Reihenfolge wie die Empfängerliste.
+		const order = new Map(keys.map((key, index) => [key, index]));
+		items.sort((a, b) => (order.get(a.dedupeKey) ?? 0) - (order.get(b.dedupeKey) ?? 0));
+		return { items, plan };
+	});
+}
+
+/**
+ * Verschickt eine Rundmail oder versucht ihre fehlgeschlagenen Mails erneut.
+ *
+ * 1. Eine Transaktion legt pro neuem Empfänger eine Zeile `PENDING` an
+ *    (`dedupeKey` `broadcast:<broadcastId>:<userId>`, eindeutig) und
+ *    beansprucht Zeilen dieser Rundmail, die `FAILED` sind und noch
+ *    Versuche übrig haben (`attempts < maxAttempts`). Zeilen `SENT` oder
+ *    `PENDING` werden übersprungen: wer die Mail hat oder bei wem es unklar
+ *    ist, bekommt sie nicht noch einmal. Hat die Rundmail schon Zeilen mit
+ *    anderem Inhalt (`metadata.contentHash`), wird nichts geschrieben.
+ * 2. Versand in Batches (`sendChunk`), erst dort wird pro Batch gerendert
+ *    (nie alle Mails auf einmal im Speicher). Der `dedupeKey` ist der
+ *    Idempotency-Key bei Lettermint, auch beim erneuten Versuch.
+ * 3. Nach jedem Batch eine eigene Transaktion mit `SENT`, `FAILED` oder
+ *    (unklar) `PENDING` mit Meldung. Nach einem schweren Fehler oder offenem
+ *    Ausgang wird der Rest als `FAILED` „Nicht versucht“ markiert, ohne
+ *    Versuch (`attempts` bleibt), also beim nächsten Mal erneut sendbar.
  *
  * @param {{
  *   broadcastId: string,
  *   content: import('#lib/broadcast/render.js').BroadcastContent,
- *   recipients: import('#lib/server/queries/broadcast.js').BroadcastRecipient[],
+ *   recipients: BroadcastRecipient[],
  *   audience: string,
  *   actor: Actor,
  *   config: import('#lib/server/broadcast.js').BroadcastConfig,
  *   sendBatch: (messages: import('#lib/server/lettermint.js').LettermintMessage[]) => Promise<import('#lib/server/lettermint.js').SendResult[]>,
- *   chunkSize?: number
+ *   chunkSize?: number,
+ *   maxAttempts?: number,
+ *   sleep?: (ms: number) => Promise<void>,
+ *   retryDelays?: number[]
  * }} params
  * @returns {Promise<BroadcastResult>}
  */
@@ -479,95 +826,87 @@ export async function sendBroadcast({
 	actor,
 	config,
 	sendBatch,
-	chunkSize = BROADCAST_CHUNK_SIZE
+	chunkSize = BROADCAST_CHUNK_SIZE,
+	maxAttempts = MAX_BROADCAST_ATTEMPTS,
+	sleep,
+	retryDelays
 }) {
-	/** @type {BroadcastItem[]} */
-	const prepared = recipients.map((recipient) => ({
-		logId: randomUUID(),
-		dedupeKey: broadcastDedupeKey(broadcastId, recipient.id),
-		recipient,
-		mail: renderBroadcast(content, recipient)
-	}));
-
+	const contentHash = broadcastContentHash(content);
 	const metadata = {
 		broadcastId,
+		contentHash,
 		subject: content.subject,
 		mode: content.mode,
 		audience: audience.slice(0, 500),
-		recipients: prepared.length,
+		recipients: recipients.length,
 		adminUserId: actor.id,
 		adminEmail: actor.email,
 		source: 'konta-admin'
 	};
 
-	const inserted = await withWriteTransaction(async (db) => {
-		const result = await db.query(
-			`INSERT INTO email_logs
-				(id, "userId", "companyId", "toEmail", type, "dedupeKey", status, attempts, metadata, "createdAt", "updatedAt")
-			SELECT v.id, v.user_id, v.company_id, v.to_email, $6, v.dedupe_key, 'PENDING', 0, $7::jsonb,
-				now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC'
-			FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
-				AS v(id, user_id, company_id, to_email, dedupe_key)
-			ON CONFLICT ("dedupeKey") DO NOTHING
-			RETURNING "dedupeKey"`,
-			[
-				prepared.map((item) => item.logId),
-				prepared.map((item) => item.recipient.id),
-				prepared.map((item) => item.recipient.companyId),
-				prepared.map((item) => item.recipient.email),
-				prepared.map((item) => item.dedupeKey),
-				BROADCAST_TYPE,
-				JSON.stringify(metadata)
-			]
-		);
-		return new Set(result.rows.map((row) => String(row.dedupeKey)));
+	const { items, plan } = await claimRows({
+		broadcastId,
+		contentHash,
+		recipients,
+		metadata,
+		maxAttempts
 	});
 
-	const items = prepared.filter((item) => inserted.has(item.dedupeKey));
 	/** @type {BroadcastResult} */
 	const result = {
-		total: prepared.length,
+		total: recipients.length,
 		sent: 0,
 		failed: 0,
-		skipped: prepared.length - items.length,
+		retryable: 0,
+		unknown: 0,
+		retried: 0,
+		alreadySent: plan.alreadySent,
+		inProgress: plan.inProgress,
+		exhausted: plan.exhausted,
 		unrecorded: 0,
 		error: null
 	};
+	const attemptsBefore = new Map(items.map((item) => [item.logId, item.attempts]));
+	const retriedIds = new Set(items.filter((item) => item.attempts > 0).map((item) => item.logId));
+	const prepared = prepareBroadcast(content);
 
-	const chunks = chunk(items, chunkSize);
 	/** @type {string | null} Grund, den Rest nicht mehr zu versuchen. */
 	let abortReason = null;
 
-	for (const batch of chunks) {
+	for (const batch of chunk(items, chunkSize)) {
 		/** @type {BroadcastOutcome[]} */
 		let outcomes;
 		if (abortReason) {
+			const reason = notAttemptedMessage(abortReason);
 			outcomes = batch.map((item) => ({
 				logId: item.logId,
 				status: 'FAILED',
 				messageId: null,
-				error: `Nicht versucht: ${abortReason}`.slice(0, 300),
-				attempts: 0
+				error: reason,
+				attempted: 0
 			}));
 		} else {
-			try {
-				const results = await sendBatch(
-					batch.map((item) =>
-						buildMessage(item.mail, item.recipient.email, config, {
+			// Erst hier rendern: nur ein Batch Mails im Speicher.
+			const sent = await sendChunk(
+				batch.map((item) => ({
+					logId: item.logId,
+					dedupeKey: item.dedupeKey,
+					message: buildMessage(
+						renderPrepared(prepared, item.recipient),
+						item.recipient.email,
+						config,
+						{
 							idempotencyKey: item.dedupeKey,
 							metadata: { broadcastId, userId: item.recipient.id, type: BROADCAST_TYPE }
-						})
+						}
 					)
-				);
-				outcomes = batchOutcomes(batch, { results });
-			} catch (error) {
-				if (!(error instanceof LettermintError)) {
-					console.error('[verwaltung] broadcast batch failed', { broadcastId }, error);
-				}
-				outcomes = batchOutcomes(batch, { error });
-				result.error ??= broadcastErrorMessage(error);
-				if (isFatalSendError(error)) abortReason = broadcastErrorMessage(error);
-			}
+				})),
+				sendBatch,
+				{ sleep, retryDelays }
+			);
+			outcomes = sent.outcomes;
+			result.error ??= sent.error;
+			if (sent.abort) abortReason = sent.abort;
 		}
 
 		try {
@@ -590,19 +929,22 @@ export async function sendBroadcast({
 			continue;
 		}
 		for (const outcome of outcomes) {
+			if (retriedIds.has(outcome.logId)) result.retried += 1;
 			if (outcome.status === 'SENT') result.sent += 1;
-			else result.failed += 1;
+			else if (outcome.status === 'UNKNOWN') result.unknown += 1;
+			else {
+				result.failed += 1;
+				if ((attemptsBefore.get(outcome.logId) ?? 0) + outcome.attempted < maxAttempts) {
+					result.retryable += 1;
+				}
+			}
 		}
 	}
 
 	logChange(actor, 'broadcast', {
 		broadcastId,
 		subject: content.subject,
-		total: result.total,
-		sent: result.sent,
-		failed: result.failed,
-		skipped: result.skipped,
-		unrecorded: result.unrecorded
+		...Object.fromEntries(Object.entries(result).filter(([key]) => key !== 'error'))
 	});
 	return result;
 }

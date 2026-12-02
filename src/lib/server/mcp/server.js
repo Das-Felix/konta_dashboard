@@ -394,7 +394,7 @@ export function createMcpServer() {
 		{
 			title: 'Rundmails',
 			description:
-				'Wie „Bisherige Rundmails“ unter /rundmail: Rundmails, die Admins aus dem Dashboard verschickt haben (email_logs mit type = broadcast, gruppiert nach metadata.broadcastId), neueste zuerst. Pro Rundmail Betreff, Format, Empfängerauswahl, Admin, Zeitpunkt und Anzahl pro Status. Der Inhalt der Mails wird nicht gespeichert. Nur lesend, Versand geht nur im Dashboard.',
+				'Wie „Bisherige Rundmails“ unter /rundmail: Rundmails, die Admins aus dem Dashboard verschickt haben (email_logs mit type = broadcast, gruppiert nach metadata.broadcastId), neueste zuerst. Pro Rundmail Betreff, Format, Empfängerauswahl, Admin, Zeitpunkt und Anzahl pro Status (unclear: PENDING mit Fehlertext, unklar ob Lettermint sie angenommen hat). Der Inhalt der Mails wird nicht gespeichert. Nur lesend, Versand geht nur im Dashboard.',
 			inputSchema: { limit: z.number().int().min(1).max(200).default(50) },
 			annotations: READ_ONLY
 		},

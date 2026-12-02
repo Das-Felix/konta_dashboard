@@ -1,10 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
 	MAX_BODY_LENGTH,
+	SAMPLE_RECIPIENT,
 	escapeHtml,
 	fillPlaceholders,
+	hasPlaceholderInTag,
 	htmlToText,
+	linkify,
+	prepareBroadcast,
 	renderBroadcast,
+	renderPrepared,
 	textToHtml,
 	unknownPlaceholders,
 	validateContent
@@ -67,7 +72,31 @@ describe('rundmail: inhalt', () => {
 	it('verlinkt keine Anführungszeichen aus dem Text in Attribute', () => {
 		const html = textToHtml('https://x.at/"onmouseover="alert(1)x');
 		expect(html).not.toContain('"onmouseover');
-		expect(html).toContain('href="https://x.at/&quot;onmouseover=&quot;alert(1)x"');
+		expect(html).toContain(
+			'<a href="https://x.at/" style="color:#5b2da8">https://x.at/</a>&quot;onmouseover=&quot;alert(1)x'
+		);
+	});
+
+	it('Adressen enden vor Anführungszeichen, spitzen Klammern und Satzzeichen', () => {
+		/** @param {string} url */
+		const link = (url) => `<a href="${url}" style="color:#5b2da8">${url}</a>`;
+		expect(linkify('Mehr auf „https://konta.at/aktion“ lesen')).toBe(
+			`Mehr auf „${link('https://konta.at/aktion')}“ lesen`
+		);
+		expect(linkify('Link: <https://konta.at/x>')).toBe(
+			`Link: &lt;${link('https://konta.at/x')}&gt;`
+		);
+		expect(linkify('Siehe "https://konta.at/y".')).toBe(
+			`Siehe &quot;${link('https://konta.at/y')}&quot;.`
+		);
+		expect(linkify("Siehe 'https://konta.at/z'!")).toBe(
+			`Siehe &#39;${link('https://konta.at/z')}&#39;!`
+		);
+		expect(linkify('(https://konta.at/a), https://de.wikipedia.org/wiki/X_(Y).')).toBe(
+			`(${link('https://konta.at/a')}), ${link('https://de.wikipedia.org/wiki/X_(Y)')}.`
+		);
+		expect(linkify('https://konta.at/?a=1&b=2')).toBe(link('https://konta.at/?a=1&amp;b=2'));
+		expect(linkify('nur https:// und Text <b>')).toBe('nur https:// und Text &lt;b&gt;');
 	});
 
 	it('HTML-Fragment bekommt ein Gerüst, ein ganzes Dokument bleibt', () => {
@@ -102,7 +131,75 @@ describe('rundmail: inhalt', () => {
 				'Klick'
 			].join('\n')
 		);
-		expect(htmlToText('&#228;&#xFC;&unknown;')).toBe('äü&unknown;');
+		expect(htmlToText('&#228;&#xFC;&unknown;&constructor;')).toBe('äü&unknown;&constructor;');
+	});
+
+	it('dekodiert Link-Adressen genau einmal', () => {
+		expect(htmlToText('<a href="https://x.at/?q=a&amp;amp;lt;b">x</a>')).toBe(
+			'x (https://x.at/?q=a&amp;lt;b)'
+		);
+		expect(htmlToText('<p>&amp;lt;b&amp;gt;</p>')).toBe('&lt;b&gt;');
+	});
+
+	it('verträgt offene Tags, Kommentare und viele Links in linearer Zeit', () => {
+		const started = performance.now();
+		for (const html of [
+			'<style'.repeat(20_000),
+			'<a href="https://x.at">'.repeat(5_000),
+			'<!--'.repeat(25_000),
+			'<a'.repeat(50_000),
+			'<<<<'.repeat(25_000) + '>',
+			'<p title="'.repeat(10_000)
+		]) {
+			htmlToText(html);
+			hasPlaceholderInTag(html);
+		}
+		expect(performance.now() - started).toBeLessThan(1000);
+		expect(htmlToText('Hallo <style>p{} und Rest')).toBe('Hallo');
+		expect(htmlToText('<a href="https://x.at">Hier')).toBe('Hier (https://x.at)');
+		expect(htmlToText('1 < 2 und <b>fett</b>')).toBe('1 < 2 und fett');
+	});
+
+	it('Text-Fassung einmal vorbereiten ergibt dasselbe wie pro Empfänger', () => {
+		const content = /** @type {const} */ ({
+			subject: 'Hi {{firstName}}',
+			mode: 'html',
+			body: '<h1>Hallo {{ firstName }}</h1><p>{{companyName}} &amp; <a href="https://konta.at">mehr</a></p>'
+		});
+		const prepared = prepareBroadcast(content);
+		const mail = renderPrepared(prepared, EVIL);
+		expect(mail).toEqual(renderBroadcast(content, EVIL));
+		expect(mail.text).toBe('Hallo <script>alert(1)</script>\n\n& mehr (https://konta.at)');
+	});
+
+	it('Platzhalter in Tags oder Attributen sind im HTML nicht erlaubt', () => {
+		expect(hasPlaceholderInTag('<a href="{{companyName}}">x</a>')).toBe(true);
+		expect(hasPlaceholderInTag('<img alt="{{ firstName }}"')).toBe(true);
+		expect(hasPlaceholderInTag('<p>Hallo {{firstName}}</p>')).toBe(false);
+		expect(hasPlaceholderInTag('1 < {{firstName}} > 0')).toBe(false);
+		expect(
+			validateContent({
+				subject: 'x',
+				mode: 'html',
+				body: '<a href="https://x.at/{{firstName}}">x</a>'
+			})
+		).toEqual({
+			ok: false,
+			error:
+				'Platzhalter gehen im HTML nur im Text, nicht in Tags oder Attributen (etwa in einem Link).'
+		});
+		// Im Textmodus gibt es keine Tags.
+		expect(
+			validateContent({ subject: 'x', mode: 'text', body: '<a href="{{firstName}}">' }).ok
+		).toBe(true);
+	});
+
+	it('Vorschau und Testmail nehmen dasselbe Beispiel', () => {
+		expect(SAMPLE_RECIPIENT).toEqual({
+			firstName: 'Max',
+			lastName: 'Muster',
+			companyName: 'Muster GmbH'
+		});
 	});
 
 	it('prüft Betreff, Format und Inhalt', () => {

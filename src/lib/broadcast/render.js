@@ -97,18 +97,58 @@ export function fillPlaceholders(template, vars, encode = (value) => value) {
 	});
 }
 
+// Adressen enden vor Leerraum, spitzen Klammern und Anführungszeichen (auch
+// typografischen), damit „https://konta.at/x“ oder <https://konta.at/x> nicht
+// das Zeichen danach in den Link ziehen.
+const URL_PATTERN = /https?:\/\/[^\s<>"'“”„‚‘’]+/g;
+const TRAILING_PUNCTUATION = '.,;:!?';
+
 /**
- * Verlinkt http(s)-Adressen in bereits escaptem Text.
+ * Satzzeichen am Ende gehören nicht zur Adresse. Eine schließende Klammer
+ * nur dann, wenn in der Adresse keine offene dazu steht.
  *
- * @param {string} escaped
+ * @param {string} url
  * @returns {string}
  */
-function autolink(escaped) {
-	return escaped.replace(/https?:\/\/[^\s<>"]+/g, (url) => {
-		const trailing = /[.,;:!?)]+$/.exec(url)?.[0] ?? '';
-		const href = trailing ? url.slice(0, -trailing.length) : url;
-		return `<a href="${href}" style="color:#5b2da8">${href}</a>${trailing}`;
-	});
+function trimUrl(url) {
+	let end = url.length;
+	let open = 0;
+	for (let index = 0; index < end; index += 1) {
+		if (url[index] === '(') open += 1;
+		else if (url[index] === ')') open -= 1;
+	}
+	while (end > 0) {
+		const char = url[end - 1];
+		if (TRAILING_PUNCTUATION.includes(char)) {
+			end -= 1;
+		} else if (char === ')' && open < 0) {
+			open += 1;
+			end -= 1;
+		} else {
+			break;
+		}
+	}
+	return url.slice(0, end);
+}
+
+/**
+ * Escapt reinen Text und verlinkt darin http(s)-Adressen. Die Adressen werden
+ * im Rohtext gesucht, Text und Adresse dann getrennt escapt.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+export function linkify(text) {
+	let html = '';
+	let last = 0;
+	for (const match of text.matchAll(URL_PATTERN)) {
+		const url = trimUrl(match[0]);
+		if (!/^https?:\/\/./.test(url)) continue;
+		const href = escapeHtml(url);
+		html += `${escapeHtml(text.slice(last, match.index))}<a href="${href}" style="color:#5b2da8">${href}</a>`;
+		last = match.index + url.length;
+	}
+	return html + escapeHtml(text.slice(last));
 }
 
 /**
@@ -149,8 +189,7 @@ export function textToHtml(text, title = '') {
 		.map((paragraph) => paragraph.trim())
 		.filter(Boolean)
 		.map(
-			(paragraph) =>
-				`<p style="margin:0 0 16px">${autolink(escapeHtml(paragraph)).replace(/\n/g, '<br>\n')}</p>`
+			(paragraph) => `<p style="margin:0 0 16px">${linkify(paragraph).replace(/\n/g, '<br>\n')}</p>`
 		);
 	return wrapDocument(paragraphs.join('\n'), title);
 }
@@ -183,7 +222,8 @@ const NAMED_ENTITIES = {
  * @returns {string}
  */
 function decodeEntities(value) {
-	return value.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (match, entity) => {
+	if (!value.includes('&')) return value;
+	return value.replace(/&(#x[0-9a-f]{1,8}|#\d{1,8}|[a-z][a-z0-9]{0,31});/gi, (match, entity) => {
 		if (entity[0] === '#') {
 			const code =
 				entity[1] === 'x' || entity[1] === 'X'
@@ -193,8 +233,49 @@ function decodeEntities(value) {
 				? String.fromCodePoint(code)
 				: match;
 		}
-		return NAMED_ENTITIES[entity] ?? match;
+		return Object.hasOwn(NAMED_ENTITIES, entity) ? NAMED_ENTITIES[entity] : match;
 	});
+}
+
+/** Inhalt dieser Elemente gehört nicht in die Text-Fassung. */
+const SKIPPED_ELEMENTS = ['head', 'style', 'script', 'title'];
+const SKIPPED_END = new Map(
+	SKIPPED_ELEMENTS.map((name) => [name, new RegExp(`</${name}\\b`, 'gi')])
+);
+/** Nach diesen schließenden Tags beginnt ein neuer Absatz. */
+const BLOCK_ELEMENTS = new Set([
+	'p',
+	'div',
+	'h1',
+	'h2',
+	'h3',
+	'h4',
+	'h5',
+	'h6',
+	'tr',
+	'table',
+	'ul',
+	'ol',
+	'blockquote',
+	'section'
+]);
+const TAG_NAME = /\/?([a-zA-Z][a-zA-Z0-9-]*)/y;
+const HREF = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i;
+
+/**
+ * Text eines Links: Beschriftung und Adresse, wenn sie sich unterscheiden.
+ * Nur http(s)- und mailto-Adressen, alles andere bleibt bloßer Text.
+ *
+ * @param {string} label schon dekodierter Text
+ * @param {string | null} href schon dekodiert
+ * @returns {string}
+ */
+function linkText(label, href) {
+	const inner = label.trim();
+	const url = href?.trim() ?? '';
+	if (!/^(https?:|mailto:)/i.test(url)) return inner;
+	const shown = url.replace(/^mailto:/i, '');
+	return !inner || inner === shown ? shown : `${inner} (${shown})`;
 }
 
 /**
@@ -202,35 +283,148 @@ function decodeEntities(value) {
  * genug für den Text-Teil: Absätze, Umbrüche, Listen und Links bleiben
  * lesbar.
  *
+ * Läuft in einem Durchgang über den Text (keine Regex, die bei offenen Tags,
+ * Kommentaren oder vielen Links quadratisch wird): sie läuft bei jedem
+ * Tastendruck in der Vorschau. Entities werden genau einmal dekodiert.
+ *
  * @param {string} html
  * @returns {string}
  */
 export function htmlToText(html) {
-	const text = html
-		.replace(/<!--[\s\S]*?-->/g, '')
-		.replace(/<(head|style|script|title)\b[\s\S]*?<\/\1\s*>/gi, '')
-		.replace(
-			/<a\b[^>]*?\bhref\s*=\s*(["'])(.*?)\1[^>]*>([\s\S]*?)<\/a\s*>/gi,
-			(_match, _quote, href, label) => {
-				const inner = label.replace(/<[^>]*>/g, '').trim();
-				const url = decodeEntities(href.trim());
-				if (!/^(https?:|mailto:)/i.test(url)) return inner;
-				const shown = url.replace(/^mailto:/i, '');
-				return !inner || decodeEntities(inner) === shown ? shown : `${inner} (${shown})`;
+	/** @type {string[]} */
+	const parts = [];
+	/** @type {{ href: string | null, start: number } | null} */
+	let link = null;
+	const length = html.length;
+	let index = 0;
+
+	const closeLink = () => {
+		if (!link) return;
+		const label = parts.splice(link.start).join('');
+		parts.push(linkText(label, link.href));
+		link = null;
+	};
+
+	while (index < length) {
+		const open = html.indexOf('<', index);
+		if (open === -1) {
+			parts.push(decodeEntities(html.slice(index)));
+			break;
+		}
+		if (open > index) parts.push(decodeEntities(html.slice(index, open)));
+
+		if (html.startsWith('<!--', open)) {
+			const end = html.indexOf('-->', open + 4);
+			index = end === -1 ? length : end + 3;
+			continue;
+		}
+		TAG_NAME.lastIndex = open + 1;
+		const name = TAG_NAME.exec(html);
+		if (!name) {
+			const next = html[open + 1];
+			if (next === '!' || next === '?') {
+				// <!doctype …>, <?xml …?>
+				const end = html.indexOf('>', open);
+				index = end === -1 ? length : end + 1;
+			} else {
+				parts.push('<');
+				index = open + 1;
 			}
-		)
-		.replace(/<br\s*\/?>/gi, '\n')
-		.replace(/<li\b[^>]*>/gi, '\n- ')
-		.replace(/<\/(p|div|h[1-6]|tr|table|ul|ol|blockquote|section)\s*>/gi, '\n\n')
-		.replace(/<\/li\s*>/gi, '')
-		.replace(/<[^>]*>/g, '');
-	return decodeEntities(text)
-		.replace(/\u00a0/g, ' ')
+			continue;
+		}
+		const end = html.indexOf('>', TAG_NAME.lastIndex);
+		if (end === -1) break; // offener Tag bis zum Ende: wie im Browser weg
+		const tag = name[1].toLowerCase();
+		const closing = name[0][0] === '/';
+		index = end + 1;
+
+		const pattern = closing ? undefined : SKIPPED_END.get(tag);
+		if (pattern) {
+			pattern.lastIndex = index;
+			const close = pattern.exec(html);
+			const closeEnd = close ? html.indexOf('>', close.index) : -1;
+			index = closeEnd === -1 ? length : closeEnd + 1;
+			continue;
+		}
+		if (tag === 'a') {
+			closeLink();
+			if (!closing) {
+				const href = HREF.exec(html.slice(open, end));
+				const raw = href ? (href[1] ?? href[2] ?? href[3]) : null;
+				link = { href: raw === null ? null : decodeEntities(raw), start: parts.length };
+			}
+		} else if (tag === 'br' && !closing) {
+			parts.push('\n');
+		} else if (tag === 'li' && !closing) {
+			parts.push('\n- ');
+		} else if (closing && BLOCK_ELEMENTS.has(tag)) {
+			parts.push('\n\n');
+		}
+	}
+	closeLink();
+
+	return tidyText(parts.join('').replace(/\u00a0/g, ' '));
+}
+
+/**
+ * Leerraum pro Zeile zusammenfassen, höchstens eine Leerzeile.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+function tidyText(text) {
+	return text
 		.split('\n')
 		.map((line) => line.replace(/[ \t]+/g, ' ').trim())
 		.join('\n')
 		.replace(/\n{3,}/g, '\n\n')
 		.trim();
+}
+
+/**
+ * Was pro Rundmail nur einmal zu tun ist (unabhängig vom Empfänger): im
+ * HTML-Modus die Text-Fassung. Die Platzhalter darin bleiben stehen und
+ * werden pro Empfänger roh eingesetzt.
+ *
+ * @typedef {Object} PreparedBroadcast
+ * @property {BroadcastContent} content
+ * @property {string | null} textTemplate nur im HTML-Modus
+ * @property {boolean} wrap HTML-Fragment, bekommt ein Gerüst
+ */
+
+/**
+ * @param {BroadcastContent} content
+ * @returns {PreparedBroadcast}
+ */
+export function prepareBroadcast(content) {
+	if (content.mode === 'text') return { content, textTemplate: null, wrap: false };
+	return {
+		content,
+		textTemplate: htmlToText(content.body),
+		wrap: !/<html[\s>]/i.test(content.body)
+	};
+}
+
+/**
+ * Eine Mail für einen Empfänger aus einer vorbereiteten Rundmail.
+ *
+ * @param {PreparedBroadcast} prepared
+ * @param {RecipientVars} vars
+ * @returns {RenderedMail}
+ */
+export function renderPrepared({ content, textTemplate, wrap }, vars) {
+	const subject = fillPlaceholders(content.subject, vars).replace(/\s+/g, ' ').trim();
+	if (content.mode === 'text' || textTemplate === null) {
+		const text = fillPlaceholders(content.body, vars).replace(/\r\n?/g, '\n').trim();
+		return { subject, text, html: textToHtml(text, subject) };
+	}
+	const filled = fillPlaceholders(content.body, vars, escapeHtml);
+	return {
+		subject,
+		html: wrap ? wrapDocument(filled, subject) : filled,
+		// Leere Platzhalter können Leerraum hinterlassen.
+		text: tidyText(fillPlaceholders(textTemplate, vars))
+	};
 }
 
 /**
@@ -241,15 +435,39 @@ export function htmlToText(html) {
  * @returns {RenderedMail}
  */
 export function renderBroadcast(content, vars) {
-	const subject = fillPlaceholders(content.subject, vars).replace(/\s+/g, ' ').trim();
-	if (content.mode === 'text') {
-		const text = fillPlaceholders(content.body, vars).replace(/\r\n?/g, '\n').trim();
-		return { subject, text, html: textToHtml(text, subject) };
-	}
-	const filled = fillPlaceholders(content.body, vars, escapeHtml);
-	const html = /<html[\s>]/i.test(filled) ? filled : wrapDocument(filled, subject);
-	return { subject, html, text: htmlToText(filled) };
+	return renderPrepared(prepareBroadcast(content), vars);
 }
+
+// Ein Tag vom `<` bis zum nächsten `<` oder `>` (auch ein offener am Ende).
+const TAG_PATTERN = /<[a-zA-Z/!][^<>]*/g;
+const HAS_PLACEHOLDER = /\{\{\s*[A-Za-z_]+\s*\}\}/;
+
+/**
+ * Stehen Platzhalter in Tags oder Attributen (`<a href="{{companyName}}">`)?
+ * Dort würden sie nur als Text escapt, das ergibt kaputte Links. Platzhalter
+ * gehören im HTML in den Text.
+ *
+ * @param {string} html
+ * @returns {boolean}
+ */
+export function hasPlaceholderInTag(html) {
+	for (const match of html.matchAll(TAG_PATTERN)) {
+		if (HAS_PLACEHOLDER.test(match[0])) return true;
+	}
+	return false;
+}
+
+/**
+ * Beispiel-Empfänger für Vorschau und Testmail, wenn niemand ausgewählt ist.
+ * Beide nehmen denselben, damit die Testmail aussieht wie die Vorschau.
+ *
+ * @type {RecipientVars}
+ */
+export const SAMPLE_RECIPIENT = Object.freeze({
+	firstName: 'Max',
+	lastName: 'Muster',
+	companyName: 'Muster GmbH'
+});
 
 /**
  * Prüft Betreff, Modus und Inhalt. Gilt auf dem Server als harte Grenze, im
@@ -283,6 +501,13 @@ export function validateContent(input) {
 	const unknown = unknownPlaceholders(`${subject}\n${body}`);
 	if (unknown.length > 0) {
 		return { ok: false, error: `Unbekannter Platzhalter: ${unknown.join(', ')}` };
+	}
+	if (mode === 'html' && hasPlaceholderInTag(body)) {
+		return {
+			ok: false,
+			error:
+				'Platzhalter gehen im HTML nur im Text, nicht in Tags oder Attributen (etwa in einem Link).'
+		};
 	}
 	return { ok: true, content: { subject, mode, body } };
 }

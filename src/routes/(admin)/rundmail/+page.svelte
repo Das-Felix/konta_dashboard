@@ -1,5 +1,6 @@
 <script>
 	import { enhance } from '$app/forms';
+	import { refreshAll } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { SvelteSet } from 'svelte/reactivity';
 	import Search from '@lucide/svelte/icons/search';
@@ -17,20 +18,24 @@
 		AUDIENCE_PRESETS,
 		DEFAULT_FILTER,
 		ONBOARDING_OPTIONS,
-		describeFilter,
 		groupLabel,
 		isSelected,
 		matchesFilter,
 		matchesSearch,
-		selectRecipients
+		pruneIds,
+		selectRecipients,
+		toggleUser
 	} from '#lib/broadcast/audience.js';
 	import {
 		MAX_BODY_LENGTH,
 		MAX_SUBJECT_LENGTH,
 		PLACEHOLDERS,
-		renderBroadcast,
+		SAMPLE_RECIPIENT,
+		prepareBroadcast,
+		renderPrepared,
 		validateContent
 	} from '#lib/broadcast/render.js';
+	import { describeResult } from '#lib/broadcast/result.js';
 
 	/** @type {import('./$types').PageProps} */
 	let { data, form } = $props();
@@ -52,7 +57,11 @@
 	const filter = $derived({ groups, marketingOnly, verifiedOnly, onboarding });
 	const selection = $derived(selectRecipients(users, filter, removed, added));
 	const recipientIds = $derived(selection.recipients.map((user) => user.id));
-	const audienceText = $derived(describeFilter(filter, selection));
+	// Einzeln hinzugefügt = in der Auswahl, aber nicht im Filter. Für diese
+	// prüft der Server Einwilligung und Bestätigung nicht nach.
+	const addedIds = $derived(
+		selection.recipients.filter((user) => !matchesFilter(user, filter)).map((user) => user.id)
+	);
 	const tooMany = $derived(rundmail ? selection.recipients.length > rundmail.maxRecipients : false);
 
 	/** Treffer pro Gruppe mit den übrigen Filtern (Einwilligung, E-Mail, Onboarding). */
@@ -91,14 +100,7 @@
 
 	/** @param {import('#lib/broadcast/audience.js').AudienceUser} user */
 	function toggle(user) {
-		if (matchesFilter(user, filter)) {
-			if (removed.has(user.id)) removed.delete(user.id);
-			else removed.add(user.id);
-		} else if (added.has(user.id)) {
-			added.delete(user.id);
-		} else {
-			added.add(user.id);
-		}
+		toggleUser(user, filter, removed, added);
 	}
 
 	function resetChanges() {
@@ -138,34 +140,167 @@
 	let previewUserId = $state(null);
 	/** @type {'html' | 'text'} */
 	let previewPart = $state('html');
-	const DUMMY = { id: '', firstName: 'Max', lastName: 'Muster', companyName: 'Muster GmbH' };
 	const sample = $derived(
 		(previewUserId && users.find((user) => user.id === previewUserId)) ||
 			selection.recipients[0] ||
 			null
 	);
-	const preview = $derived(renderBroadcast({ subject, mode, body }, sample ?? DUMMY));
+	// Empfängerunabhängiges (Text-Fassung im HTML-Modus) nur einmal pro Änderung.
+	const prepared = $derived(prepareBroadcast({ subject, mode, body }));
+	const preview = $derived(renderPrepared(prepared, sample ?? SAMPLE_RECIPIENT));
 
 	// Senden
+	//
+	// Die broadcastId gehört zum Entwurf, nicht zu den Daten der Seite: nach
+	// dem Versand lädt SvelteKit die Daten neu (mit neuer ID), der Entwurf
+	// behält aber seine. Ein zweiter Klick ist damit ein erneuter Versuch für
+	// genau diese Rundmail (der Server schickt nur Fehlgeschlagene noch einmal),
+	// nie eine zweite Rundmail. Eine neue ID gibt es nur über „Neue Rundmail“.
+	/** @returns {string} */
+	function freshBroadcastId() {
+		if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+			return crypto.randomUUID();
+		}
+		return data.rundmail?.broadcastId ?? '';
+	}
+	// Erster Entwurf: die ID aus `load` (auf Server und Client dieselbe, also
+	// ohne Unterschied beim Hydrieren). Spätere Neuladen der Daten ändern sie
+	// nicht.
+	const initialBroadcastId = () => data.rundmail?.broadcastId ?? '';
+	let broadcastId = $state(initialBroadcastId());
+	/**
+	 * `draft`: noch nicht abgeschickt. `retry`: abgeschickt, es gibt
+	 * Fehlgeschlagene (oder der Ausgang ist offen). `done`: nichts mehr zu tun.
+	 *
+	 * @type {'draft' | 'retry' | 'done'}
+	 */
+	let phase = $state('draft');
+	/** Inhalt, mit dem diese Rundmail verschickt wurde. */
+	let sentContent = $state(
+		/** @type {import('#lib/broadcast/render.js').BroadcastContent | null} */ (null)
+	);
+	/** @type {{ tone: 'info' | 'error', title: string | null, summary: string, detail: string | null } | null} */
+	let sendNotice = $state(null);
+	const contentChanged = $derived(
+		sentContent !== null &&
+			(!validation.ok ||
+				validation.content.subject !== sentContent.subject ||
+				validation.content.mode !== sentContent.mode ||
+				validation.content.body !== sentContent.body)
+	);
+
 	let code = $state('');
 	/** @type {Record<string, boolean>} */
 	let submitting = $state({});
 
+	function restoreContent() {
+		if (!sentContent) return;
+		subject = sentContent.subject;
+		mode = sentContent.mode;
+		body = sentContent.body;
+	}
+
+	function startNew() {
+		broadcastId = freshBroadcastId();
+		phase = 'draft';
+		sentContent = null;
+		sendNotice = null;
+		subject = '';
+		body = '';
+		mode = 'text';
+		code = '';
+		resetChanges();
+	}
+
+	const UNCERTAIN =
+		'Die Antwort auf den Versand ist nicht angekommen, etwa wegen eines Zeitlimits. Der Versand kann im Hintergrund noch laufen. Den Stand siehst du unten unter „Bisherige Rundmails“. Erneut senden ist sicher: wer die Mail schon hat, bekommt sie nicht noch einmal.';
+
 	/** @type {import('./$types').SubmitFunction} */
 	const onSubmit = ({ action, cancel }) => {
 		const kind = action.search.includes('/send') ? 'send' : 'test';
+		const submitted = validation.ok ? validation.content : null;
+		const submittedId = broadcastId;
 		if (kind === 'send') {
 			const count = formatNumber(recipientIds.length);
-			if (!window.confirm(`Rundmail „${subject.trim()}“ jetzt an ${count} Empfänger senden?`)) {
+			const question =
+				phase === 'draft'
+					? `Rundmail „${subject.trim()}“ jetzt an ${count} Empfänger senden?`
+					: `Fehlgeschlagene Mails der Rundmail „${subject.trim()}“ erneut senden? Wer sie schon bekommen hat, bekommt sie nicht noch einmal.`;
+			if (!window.confirm(question)) {
 				cancel();
 				return;
 			}
+			sendNotice = null;
 		}
 		submitting[kind] = true;
-		return async ({ update }) => {
-			await update({ reset: false });
-			submitting[kind] = false;
-			if (kind === 'send') code = '';
+		return async ({ result, update }) => {
+			try {
+				if (kind === 'test') {
+					await update({ reset: false });
+					return;
+				}
+				if (result.type === 'error') {
+					// Kein Wechsel auf die Fehlerseite: der Versand kann noch laufen
+					// (etwa nach einem Proxy-Zeitlimit). Formular und Entwurf bleiben.
+					sendNotice = { tone: 'error', title: 'Ausgang offen', summary: UNCERTAIN, detail: null };
+					if (submittedId === broadcastId) {
+						phase = 'retry';
+						sentContent ??= submitted;
+					}
+					await refreshAll().catch(() => {});
+					return;
+				}
+				if (result.type === 'success') {
+					const outcome = /** @type {any} */ (result.data);
+					if (outcome?.result && outcome.broadcastId === broadcastId) {
+						const described = describeResult(outcome.result, rundmail?.maxAttempts ?? 3);
+						sendNotice = {
+							tone: described.tone,
+							title: described.title,
+							summary: described.summary,
+							detail: outcome.result.error ?? null
+						};
+						sentContent = submitted;
+						phase = described.canRetry ? 'retry' : 'done';
+					}
+					await update({ reset: false });
+					return;
+				}
+				if (result.type === 'failure') {
+					const failure = /** @type {any} */ (result.data);
+					sendNotice = {
+						tone: 'error',
+						title: null,
+						summary: failure?.error ?? 'Das hat nicht geklappt.',
+						detail: null
+					};
+					// Für diese Rundmail ist nichts mehr offen: abgeschlossen.
+					if (failure?.nothingToSend && phase !== 'draft' && submittedId === broadcastId) {
+						phase = 'done';
+					}
+					if (failure?.maybeSent && submittedId === broadcastId) {
+						phase = 'retry';
+						sentContent ??= submitted;
+					}
+					// Bei Konflikten (Auswahl, Konten, Stand der Rundmail) die Daten
+					// neu laden, damit die Seite den aktuellen Stand zeigt. Die
+					// broadcastId des Entwurfs bleibt.
+					await update({
+						reset: false,
+						refreshAll: result.status === 409 || Boolean(failure?.maybeSent)
+					});
+					return;
+				}
+				await update({ reset: false });
+			} finally {
+				pruneIds(removed, users);
+				pruneIds(added, users);
+				if (previewUserId && !users.some((user) => user.id === previewUserId)) {
+					previewUserId = null;
+				}
+				submitting[kind] = false;
+				if (kind === 'send') code = '';
+			}
 		};
 	};
 
@@ -195,11 +330,24 @@
 		und melde dich danach hier neu an.
 	</Notice>
 {:else if rundmail}
-	<form method="POST" action="?/send" use:enhance={onSubmit} class="flex flex-col gap-4">
-		<input type="hidden" name="broadcastId" value={rundmail.broadcastId} />
+	<!-- multipart: bis zu 5000 IDs und 100.000 Zeichen HTML wären urlencoded
+	     ein Vielfaches größer (siehe BODY_SIZE_LIMIT im README). -->
+	<form
+		method="POST"
+		action="?/send"
+		enctype="multipart/form-data"
+		use:enhance={onSubmit}
+		class="flex flex-col gap-4"
+	>
+		<input type="hidden" name="broadcastId" value={broadcastId} />
 		<input type="hidden" name="ids" value={recipientIds.join(',')} />
 		<input type="hidden" name="expectedCount" value={recipientIds.length} />
-		<input type="hidden" name="audience" value={audienceText} />
+		<input type="hidden" name="filterGroups" value={groups.join(',')} />
+		<input type="hidden" name="marketingOnly" value={marketingOnly ? '1' : '0'} />
+		<input type="hidden" name="verifiedOnly" value={verifiedOnly ? '1' : '0'} />
+		<input type="hidden" name="onboarding" value={onboarding} />
+		<input type="hidden" name="addedIds" value={addedIds.join(',')} />
+		<input type="hidden" name="removedCount" value={selection.removed} />
 		<input type="hidden" name="sampleUserId" value={sample?.id ?? ''} />
 
 		<div class="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
@@ -530,20 +678,10 @@
 					{:else if form?.action === 'test' && 'success' in form}
 						<Notice class="mb-4">{form.success}</Notice>
 					{/if}
-					{#if form?.action === 'send' && 'error' in form}
-						<Notice tone="error" class="mb-4">{form.error}</Notice>
-					{:else if form?.action === 'send' && 'result' in form && form.result}
-						<Notice
-							tone={form.result.failed > 0 || form.result.unrecorded > 0 ? 'error' : 'info'}
-							title={form.result.failed > 0 || form.result.unrecorded > 0
-								? 'Rundmail mit Fehlern verschickt'
-								: 'Rundmail verschickt'}
-							class="mb-4"
-						>
-							{formatNumber(form.result.sent)} versendet, {formatNumber(form.result.failed)} fehlgeschlagen{#if form.result.skipped > 0},
-								{formatNumber(form.result.skipped)} übersprungen (schon verschickt){/if}{#if form.result.unrecorded > 0},
-								{formatNumber(form.result.unrecorded)} ohne gespeicherten Status{/if}.
-							{#if form.result.error}<br />{form.result.error}{/if}
+					{#if sendNotice}
+						<Notice tone={sendNotice.tone} title={sendNotice.title ?? undefined} class="mb-4">
+							{sendNotice.summary}
+							{#if sendNotice.detail}<br />{sendNotice.detail}{/if}
 						</Notice>
 					{/if}
 
@@ -568,34 +706,68 @@
 						</div>
 					</div>
 
-					<div
-						class="mt-5 flex flex-col gap-3 border-t border-ink-100 pt-5 sm:flex-row sm:items-end"
-					>
-						<label class="flex flex-col gap-1.5">
-							<span class="text-sm font-semibold text-ink">Bestätigungscode</span>
-							<input
-								name="code"
-								bind:value={code}
-								inputmode="numeric"
-								autocomplete="one-time-code"
-								pattern="[0-9 ]*"
-								maxlength="7"
-								class="{inputClass} tnum w-full tracking-[0.2em] sm:w-[160px]"
-							/>
-						</label>
-						<Button
-							type="submit"
-							variant="inverse"
-							icon={Send}
-							disabled={!validation.ok ||
-								recipientIds.length === 0 ||
-								tooMany ||
-								code.replace(/\s/g, '').length !== 6 ||
-								submitting.send}
+					{#if phase === 'done'}
+						<div class="mt-5 flex flex-col gap-3 border-t border-ink-100 pt-5">
+							<p class="m-0 text-[14px] text-ink-500">
+								Diese Rundmail ist abgeschlossen. Für die nächste startest du einen neuen Entwurf.
+							</p>
+							<div>
+								<Button type="button" variant="inverse" onclick={startNew}>Neue Rundmail</Button>
+							</div>
+						</div>
+					{:else}
+						{#if phase === 'retry'}
+							<p class="m-0 mt-5 text-[14px] text-ink-500">
+								Erneut senden schickt nur die fehlgeschlagenen Mails dieser Rundmail noch einmal,
+								dazu Empfänger, die du inzwischen dazugenommen hast. Wer sie schon hat, bekommt sie
+								nicht doppelt. Es braucht einen frischen Code.
+							</p>
+							{#if contentChanged}
+								<Notice tone="error" class="mt-3">
+									Du hast Betreff, Format oder Inhalt geändert. Fehlgeschlagene gehen nur mit dem
+									ursprünglichen Inhalt erneut raus.
+									<button
+										type="button"
+										class="focus-ring cursor-pointer rounded-sm border-0 bg-transparent p-0 font-medium text-violet-700 hover:underline"
+										onclick={restoreContent}>Ursprünglichen Inhalt wiederherstellen</button
+									>
+								</Notice>
+							{/if}
+						{/if}
+						<div
+							class="mt-5 flex flex-col gap-3 border-t border-ink-100 pt-5 sm:flex-row sm:items-end"
 						>
-							An {formatNumber(recipientIds.length)} Empfänger senden
-						</Button>
-					</div>
+							<label class="flex flex-col gap-1.5">
+								<span class="text-sm font-semibold text-ink">Bestätigungscode</span>
+								<input
+									name="code"
+									bind:value={code}
+									inputmode="numeric"
+									autocomplete="one-time-code"
+									pattern="[0-9 ]*"
+									maxlength="7"
+									class="{inputClass} tnum w-full tracking-[0.2em] sm:w-[160px]"
+								/>
+							</label>
+							<Button
+								type="submit"
+								variant="inverse"
+								icon={Send}
+								disabled={!validation.ok ||
+									recipientIds.length === 0 ||
+									tooMany ||
+									contentChanged ||
+									code.replace(/\s/g, '').length !== 6 ||
+									submitting.send}
+							>
+								{#if phase === 'retry'}
+									Fehlgeschlagene erneut senden
+								{:else}
+									An {formatNumber(recipientIds.length)} Empfänger senden
+								{/if}
+							</Button>
+						</div>
+					{/if}
 				</Card>
 			</div>
 		</div>
@@ -623,6 +795,7 @@
 							<th class="{headClass} text-right">Versendet</th>
 							<th class="{headClass} text-right">Fehler</th>
 							<th class="{headClass} text-right">Offen</th>
+							<th class="{headClass} text-right">Unklar</th>
 						</tr>
 					</thead>
 					<tbody>
@@ -650,9 +823,16 @@
 										: 'text-ink-300'}">{formatNumber(row.failed)}</td
 								>
 								<td
-									class="tnum px-1 py-2 text-right {row.pending
+									class="tnum px-1 py-2 text-right {row.pending - row.unclear
 										? 'font-semibold text-violet-700'
-										: 'text-ink-300'}">{formatNumber(row.pending)}</td
+										: 'text-ink-300'}">{formatNumber(row.pending - row.unclear)}</td
+								>
+								<td
+									class="tnum px-1 py-2 text-right {row.unclear
+										? 'font-semibold text-error'
+										: 'text-ink-300'}"
+									title="Unklar, ob Lettermint sie angenommen hat. Bitte dort prüfen."
+									>{formatNumber(row.unclear)}</td
 								>
 							</tr>
 						{/each}

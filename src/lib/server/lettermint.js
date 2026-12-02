@@ -7,7 +7,11 @@
  *   Scheitert eine, stehen die schon angenommenen im Fehler unter
  *   `details.accepted` (Index und `message_id`). Jede Mail trägt einen
  *   eigenen `idempotency_key`, ein erneuter Versuch schickt also nichts
- *   doppelt.
+ *   doppelt: angenommene Mails liefern ihr ursprüngliches Ergebnis.
+ * - 409 `IDEMPOTENCY_CONFLICT` im Batch: nichts wurde verschickt,
+ *   `details.conflicts` nennt die Mails, deren Key schon benutzt ist (anderer
+ *   Inhalt, läuft noch, oder ein früherer Versuch endete unklar, etwa mit
+ *   5xx; dann bleibt der Key 24 Stunden gesperrt).
  * - 429 wird mit `Retry-After` begrenzt wiederholt.
  * - Das Token steht nur im Header, nie in Fehlern oder Logs.
  */
@@ -46,11 +50,18 @@ const MAX_RETRY_WAIT_SECONDS = 30;
  * @property {string} messageId
  */
 
+/**
+ * @typedef {Object} ConflictItem
+ * @property {number | null} index Position im Batch, wenn geliefert
+ * @property {string | null} key `idempotency_key`, wenn geliefert
+ * @property {boolean} outcomeUnknown früherer Versuch endete unklar
+ */
+
 /** Fehler der API, mit einer Meldung ohne Geheimnisse. */
 export class LettermintError extends Error {
 	/**
 	 * @param {string} message
-	 * @param {{ status?: number, code?: string | null, accepted?: AcceptedItem[], retryAfter?: number | null, fields?: Record<string, string[]> }} [info]
+	 * @param {{ status?: number, code?: string | null, accepted?: AcceptedItem[], acceptedListed?: boolean, conflicts?: ConflictItem[] | null, retryAfter?: number | null, fields?: Record<string, string[]> }} [info]
 	 */
 	constructor(message, info = {}) {
 		super(message);
@@ -60,6 +71,13 @@ export class LettermintError extends Error {
 		this.code = info.code ?? null;
 		/** Im Batch schon angenommene Mails (vor dem Fehler). */
 		this.accepted = info.accepted ?? [];
+		/**
+		 * Stand `details.accepted` in der Antwort (auch leer)? Dann ist die
+		 * erste nicht angenommene Mail die, an der der Batch gescheitert ist.
+		 */
+		this.acceptedListed = info.acceptedListed ?? false;
+		/** `details.conflicts` bei 409, `null` wenn nicht geliefert. */
+		this.conflicts = info.conflicts ?? null;
 		this.retryAfter = info.retryAfter ?? null;
 		this.fields = info.fields ?? {};
 	}
@@ -93,6 +111,24 @@ function parseAccepted(value) {
 		return Number.isInteger(index) && typeof messageId === 'string' && messageId
 			? [{ index, messageId }]
 			: [];
+	});
+}
+
+/**
+ * @param {unknown} value
+ * @returns {ConflictItem[] | null}
+ */
+function parseConflicts(value) {
+	if (!Array.isArray(value)) return null;
+	return value.flatMap((item) => {
+		if (!item || typeof item !== 'object') return [];
+		const index = Number(item.index);
+		const key = typeof item.idempotency_key === 'string' ? item.idempotency_key : null;
+		const validIndex = item.index !== undefined && item.index !== null && Number.isInteger(index);
+		if (!validIndex && !key) return [];
+		return [
+			{ index: validIndex ? index : null, key, outcomeUnknown: item.outcome_unknown === true }
+		];
 	});
 }
 
@@ -151,6 +187,10 @@ export function parseErrorResponse(status, body, retryAfterHeader = null) {
 		status,
 		code,
 		accepted: parseAccepted(structured?.details?.accepted),
+		acceptedListed: Array.isArray(structured?.details?.accepted),
+		conflicts: parseConflicts(
+			Array.isArray(structured?.details) ? structured.details : structured?.details?.conflicts
+		),
 		retryAfter,
 		fields
 	});
@@ -290,3 +330,18 @@ export function createLettermintClient({
 }
 
 /** @typedef {ReturnType<typeof createLettermintClient>} LettermintClient */
+
+/**
+ * Ist offen, ob Lettermint die Mails angenommen hat? Bei Zeitüberschreitung,
+ * Netzwerkfehler, Serverfehler (5xx) oder einer 202 ohne lesbare Antwort kann
+ * die Anfrage durchgegangen sein. Solche Mails dürfen nicht als
+ * fehlgeschlagen gelten, sonst gingen sie beim nächsten Versuch womöglich
+ * doppelt raus.
+ *
+ * @param {unknown} error
+ * @returns {boolean}
+ */
+export function isUnknownOutcome(error) {
+	if (!(error instanceof LettermintError)) return false;
+	return error.status === 0 || error.status >= 500 || error.code === 'UNEXPECTED_RESPONSE';
+}

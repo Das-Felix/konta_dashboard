@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
 	LettermintError,
 	createLettermintClient,
+	isUnknownOutcome,
 	parseErrorResponse,
 	parseRetryAfter
 } from './lettermint.js';
@@ -176,5 +177,43 @@ describe('lettermint', () => {
 		expect(parseRetryAfter('Wed, 02 Dec 2026 12:00:10 GMT', now)).toBe(10);
 		expect(parseRetryAfter('quatsch', now)).toBeNull();
 		expect(parseRetryAfter(null, now)).toBeNull();
+	});
+
+	it('liest Konflikte und ob angenommene Mails gelistet sind', () => {
+		const conflict = parseErrorResponse(409, {
+			error: {
+				code: 'IDEMPOTENCY_CONFLICT',
+				message: 'Idempotency conflict',
+				details: {
+					conflicts: [
+						{ index: 1, idempotency_key: 'k1', outcome_unknown: true },
+						{ idempotency_key: 'k3' },
+						{ foo: 'bar' }
+					]
+				}
+			}
+		});
+		expect(conflict.conflicts).toEqual([
+			{ index: 1, key: 'k1', outcomeUnknown: true },
+			{ index: null, key: 'k3', outcomeUnknown: false }
+		]);
+		expect(parseErrorResponse(409, { message: 'busy' }).conflicts).toBeNull();
+
+		const listed = parseErrorResponse(422, {
+			error: { code: 'VALIDATION_ERROR', message: 'x', details: { accepted: [] } }
+		});
+		expect(listed.acceptedListed).toBe(true);
+		expect(parseErrorResponse(422, { message: 'x' }).acceptedListed).toBe(false);
+	});
+
+	it('erkennt offene Ausgänge', () => {
+		expect(isUnknownOutcome(new LettermintError('x', { status: 0, code: 'TIMEOUT' }))).toBe(true);
+		expect(isUnknownOutcome(new LettermintError('x', { status: 502 }))).toBe(true);
+		expect(
+			isUnknownOutcome(new LettermintError('x', { status: 202, code: 'UNEXPECTED_RESPONSE' }))
+		).toBe(true);
+		expect(isUnknownOutcome(new LettermintError('x', { status: 422 }))).toBe(false);
+		expect(isUnknownOutcome(new LettermintError('x', { status: 409 }))).toBe(false);
+		expect(isUnknownOutcome(new Error('x'))).toBe(false);
 	});
 });

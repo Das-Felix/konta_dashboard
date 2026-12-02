@@ -185,6 +185,91 @@ export function isSelected(user, filter, removed, added) {
 }
 
 /**
+ * Häkchen in der Liste setzen oder entfernen. Wer entfernt wird, bleibt auch
+ * bei einem anderen Filter draußen; wer hinzugefügt wird, bleibt drin. Dafür
+ * räumt jede Änderung die jeweils andere Menge auf (sonst käme ein entfernter,
+ * vorher einzeln hinzugefügter Nutzer beim Zurückschalten des Filters wieder).
+ *
+ * @param {AudienceUser} user
+ * @param {AudienceFilter} filter
+ * @param {Set<string>} removed
+ * @param {Set<string>} added
+ */
+export function toggleUser(user, filter, removed, added) {
+	if (isSelected(user, filter, removed, added)) {
+		added.delete(user.id);
+		removed.add(user.id);
+	} else {
+		removed.delete(user.id);
+		added.add(user.id);
+	}
+}
+
+/**
+ * Entfernt IDs, die es in `users` nicht mehr gibt (Konto inzwischen gelöscht).
+ *
+ * @param {Set<string>} ids
+ * @param {AudienceUser[]} users
+ */
+export function pruneIds(ids, users) {
+	if (ids.size === 0) return;
+	const known = new Set(users.map((user) => user.id));
+	for (const id of [...ids]) {
+		if (!known.has(id)) ids.delete(id);
+	}
+}
+
+/**
+ * Filter aus dem Formular, streng geprüft: nur bekannte Gruppen, Schalter
+ * nur als `1` oder `0`. `null`, wenn etwas nicht passt.
+ *
+ * @param {{ groups: string, marketingOnly: string, verifiedOnly: string, onboarding: string }} raw
+ * @returns {AudienceFilter | null}
+ */
+export function parseFilter(raw) {
+	const values = raw.groups ? raw.groups.split(',') : [];
+	/** @type {AudienceGroup[]} */
+	const groups = [];
+	for (const value of values) {
+		const group = AUDIENCE_GROUPS.find((entry) => entry.value === value)?.value;
+		if (!group) return null;
+		if (!groups.includes(group)) groups.push(group);
+	}
+	const flag = (/** @type {string} */ value) =>
+		value === '1' ? true : value === '0' ? false : null;
+	const marketingOnly = flag(raw.marketingOnly);
+	const verifiedOnly = flag(raw.verifiedOnly);
+	const onboarding = ONBOARDING_OPTIONS.find((entry) => entry.value === raw.onboarding)?.value;
+	if (marketingOnly === null || verifiedOnly === null || !onboarding) return null;
+	return { groups, marketingOnly, verifiedOnly, onboarding };
+}
+
+/**
+ * Empfänger, die laut Datenbank nicht mehr zu den Bedingungen des Filters
+ * passen (Einwilligung zurückgezogen, E-Mail nicht mehr bestätigt). Einzeln
+ * hinzugefügte zählen nicht: die hat der Admin bewusst gewählt.
+ *
+ * @param {{ id: string, marketing: boolean, verified: boolean }[]} recipients
+ * @param {Pick<AudienceFilter, 'marketingOnly' | 'verifiedOnly'>} filter
+ * @param {Set<string>} added
+ * @returns {{ marketing: number, verified: number, total: number }}
+ */
+export function conditionViolations(recipients, filter, added) {
+	let marketing = 0;
+	let verified = 0;
+	let total = 0;
+	for (const recipient of recipients) {
+		if (added.has(recipient.id)) continue;
+		const noMarketing = filter.marketingOnly && !recipient.marketing;
+		const notVerified = filter.verifiedOnly && !recipient.verified;
+		if (noMarketing) marketing += 1;
+		if (notVerified) verified += 1;
+		if (noMarketing || notVerified) total += 1;
+	}
+	return { marketing, verified, total };
+}
+
+/**
  * Lesbare Beschreibung der Auswahl für das Protokoll (`metadata.audience`).
  *
  * @param {AudienceFilter} filter

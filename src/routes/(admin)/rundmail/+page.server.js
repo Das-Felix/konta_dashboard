@@ -1,20 +1,30 @@
 import { randomUUID } from 'node:crypto';
 import { error, fail } from '@sveltejs/kit';
-import { validateContent, renderBroadcast } from '#lib/broadcast/render.js';
+import { SAMPLE_RECIPIENT, validateContent, renderBroadcast } from '#lib/broadcast/render.js';
+import { conditionViolations, describeFilter, parseFilter } from '#lib/broadcast/audience.js';
 import {
+	MAX_BROADCAST_ATTEMPTS,
 	MAX_RECIPIENTS,
+	broadcastContentHash,
+	broadcastDedupeKey,
 	buildMessage,
 	getBroadcastAccess,
 	getBroadcastConfig,
 	getLettermintClient,
 	isBroadcastId,
 	parseUserIds,
+	planBroadcast,
 	testMailLimiter
 } from '#lib/server/broadcast.js';
 import { verifyStepUp } from '#lib/server/manage/access.js';
-import { sendBroadcast } from '#lib/server/manage/operations.js';
+import { CONTENT_CHANGED, ManageError, sendBroadcast } from '#lib/server/manage/operations.js';
 import { LettermintError } from '#lib/server/lettermint.js';
-import { getRecipientsByIds, listAudience, listBroadcasts } from '#lib/server/queries/broadcast.js';
+import {
+	getBroadcastProgress,
+	getRecipientsByIds,
+	listAudience,
+	listBroadcasts
+} from '#lib/server/queries/broadcast.js';
 
 /** @type {import('./$types').PageServerLoad} */
 export async function load({ locals }) {
@@ -29,8 +39,9 @@ export async function load({ locals }) {
 	return {
 		access: { status: access.status },
 		rundmail: {
-			// Neu bei jedem Laden: ein zweites Abschicken derselben Seite schickt
-			// nichts doppelt (siehe sendBroadcast).
+			// Vorschlag für eine neue Rundmail, falls der Browser keine eigene ID
+			// erzeugen kann. Die Seite hält die ID eines Entwurfs fest, ein
+			// Neuladen der Daten ändert sie nicht (siehe +page.svelte).
 			broadcastId: randomUUID(),
 			audience,
 			history,
@@ -42,7 +53,8 @@ export async function load({ locals }) {
 				firstName: access.manager.firstName,
 				lastName: access.manager.lastName
 			},
-			maxRecipients: MAX_RECIPIENTS
+			maxRecipients: MAX_RECIPIENTS,
+			maxAttempts: MAX_BROADCAST_ATTEMPTS
 		}
 	};
 }
@@ -93,14 +105,11 @@ export const actions = {
 		}
 
 		// Platzhalter wie in der Vorschau: mit dem gewählten Beispiel-Empfänger,
-		// sonst mit deinen eigenen Daten. Geschickt wird immer nur an dich.
+		// sonst mit demselben Beispiel wie die Vorschau. Geschickt wird immer nur
+		// an dich.
 		const sampleId = parseUserIds(field(form, 'sampleUserId'), 1)?.[0];
 		const sample = sampleId ? (await getRecipientsByIds([sampleId]))[0] : undefined;
-		const vars = sample ?? {
-			firstName: manager.firstName,
-			lastName: manager.lastName,
-			companyName: null
-		};
+		const vars = sample ?? SAMPLE_RECIPIENT;
 
 		const config = getBroadcastConfig();
 		const mail = renderBroadcast(content.content, vars);
@@ -127,6 +136,9 @@ export const actions = {
 		if (access.status !== 'ready') error(403, 'Rundmail ist nicht verfügbar.');
 		const manager = access.manager;
 
+		// Reihenfolge: erst alles prüfen und frisch aus der Datenbank lesen, dann
+		// den Code verbrauchen, dann schreiben. Was an einer Prüfung scheitert,
+		// kostet keinen Code.
 		const form = await request.formData();
 		const broadcastId = field(form, 'broadcastId');
 		if (!isBroadcastId(broadcastId)) {
@@ -150,19 +162,33 @@ export const actions = {
 				error: 'Die Empfängerzahl passt nicht zur Auswahl. Es wurde nichts verschickt.'
 			});
 		}
-		const audience = field(form, 'audience')
-			// eslint-disable-next-line no-control-regex
-			.replace(/[\u0000-\u001f\u007f]/g, ' ')
-			.trim()
-			.slice(0, 500);
-
-		const step = verifyStepUp(manager, field(form, 'code'));
-		if (step !== 'ok') {
-			return fail(step === 'locked' ? 429 : 400, { action: 'send', error: STEP_UP_ERRORS[step] });
+		const filter = parseFilter({
+			groups: field(form, 'filterGroups'),
+			marketingOnly: field(form, 'marketingOnly'),
+			verifiedOnly: field(form, 'verifiedOnly'),
+			onboarding: field(form, 'onboarding')
+		});
+		const addedIds = parseUserIds(field(form, 'addedIds'));
+		const removedCount = Number(field(form, 'removedCount') || '0');
+		if (
+			!filter ||
+			!addedIds ||
+			!Number.isInteger(removedCount) ||
+			removedCount < 0 ||
+			removedCount > 1_000_000
+		) {
+			return fail(400, {
+				action: 'send',
+				error: 'Die Auswahl ist ungültig. Lad die Seite bitte neu.'
+			});
 		}
+		const idSet = new Set(ids);
+		const added = new Set(addedIds.filter((id) => idSet.has(id)));
 
+		/** @type {import('#lib/server/queries/broadcast.js').BroadcastRecipient[]} */
+		let recipients;
 		try {
-			const recipients = await getRecipientsByIds(ids);
+			recipients = await getRecipientsByIds(ids);
 			if (recipients.length !== expectedCount) {
 				return fail(409, {
 					action: 'send',
@@ -170,22 +196,81 @@ export const actions = {
 				});
 			}
 
+			// Der Filter lief im Browser auf dem Stand beim Laden der Seite.
+			// Einwilligung und Bestätigung zählen aber jetzt.
+			const violations = conditionViolations(recipients, filter, added);
+			if (violations.total > 0) {
+				/** @type {string[]} */
+				const reasons = [];
+				if (violations.marketing > 0)
+					reasons.push(`${violations.marketing} ohne Marketing-Einwilligung`);
+				if (violations.verified > 0) reasons.push(`${violations.verified} ohne bestätigte E-Mail`);
+				return fail(409, {
+					action: 'send',
+					error: `${violations.total} ${violations.total === 1 ? 'Konto passt' : 'Konten passen'} nicht mehr zu den Bedingungen (${reasons.join(', ')}). Die Seite zeigt jetzt den aktuellen Stand, bitte prüf die Auswahl. Es wurde nichts verschickt.`
+				});
+			}
+
+			const keys = recipients.map((recipient) => broadcastDedupeKey(broadcastId, recipient.id));
+			const progress = await getBroadcastProgress(broadcastId, keys);
+			const hash = broadcastContentHash(content.content);
+			if (progress.hashes.some((value) => value !== hash)) {
+				return fail(409, { action: 'send', error: CONTENT_CHANGED });
+			}
+			const plan = planBroadcast(keys, progress.rows);
+			if (plan.insert.length === 0 && plan.claim.length === 0) {
+				/** @type {string[]} */
+				const parts = [];
+				if (plan.alreadySent > 0) parts.push(`${plan.alreadySent} hatten die Mail schon`);
+				if (plan.inProgress > 0) parts.push(`${plan.inProgress} sind noch offen oder unklar`);
+				if (plan.exhausted > 0) {
+					parts.push(
+						`${plan.exhausted} sind nach ${MAX_BROADCAST_ATTEMPTS} Versuchen ausgeschöpft`
+					);
+				}
+				return fail(409, {
+					action: 'send',
+					nothingToSend: true,
+					error: `Es gibt nichts zu senden: ${parts.join(', ')}. Es wurde nichts verschickt.`
+				});
+			}
+		} catch (err) {
+			console.error(
+				'[verwaltung] broadcast check failed',
+				{ broadcastId, admin: manager.email },
+				err
+			);
+			return fail(500, {
+				action: 'send',
+				error: 'Die Prüfung vor dem Versand hat nicht geklappt. Es wurde nichts verschickt.'
+			});
+		}
+
+		const step = verifyStepUp(manager, field(form, 'code'));
+		if (step !== 'ok') {
+			return fail(step === 'locked' ? 429 : 400, { action: 'send', error: STEP_UP_ERRORS[step] });
+		}
+
+		try {
 			const config = getBroadcastConfig();
 			const client = getLettermintClient(config);
 			const result = await sendBroadcast({
 				broadcastId,
 				content: content.content,
 				recipients,
-				audience: audience || 'ohne Beschreibung',
+				// Aus den geprüften Werten gebaut, nicht aus freiem Text der Seite.
+				audience: describeFilter(filter, { removed: removedCount, added: added.size }),
 				actor: { id: manager.id, email: manager.email },
 				config,
 				sendBatch: (messages) => client.sendBatch(messages)
 			});
-			return { action: 'send', result };
+			return { action: 'send', broadcastId, result };
 		} catch (err) {
+			if (err instanceof ManageError) return fail(409, { action: 'send', error: err.message });
 			console.error('[verwaltung] broadcast failed', { broadcastId, admin: manager.email }, err);
 			return fail(500, {
 				action: 'send',
+				maybeSent: true,
 				error:
 					'Das hat nicht geklappt. Unter „Bisherige Rundmails“ siehst du, ob schon etwas verschickt wurde.'
 			});

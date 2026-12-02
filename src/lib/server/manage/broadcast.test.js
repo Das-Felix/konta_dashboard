@@ -1,37 +1,125 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+/**
+ * Kleine `email_logs`-Tabelle im Speicher, die genau die Anweisungen von
+ * `sendBroadcast` versteht.
+ *
+ * @typedef {{ id: string, dedupeKey: string, status: string, attempts: number, messageId: string | null, error: string | null, toEmail: string, metadata: any }} Row
+ */
+
 /** @type {{ text: string, params: any[] }[]} */
 const statements = [];
-/** @type {{ failUpdates: boolean, existing: Set<string> }} */
-const db = { failUpdates: false, existing: new Set() };
+/** @type {{ failUpdates: boolean, rows: Map<string, Row> }} */
+const db = { failUpdates: false, rows: new Map() };
+
+/**
+ * @param {string} text
+ * @param {any[]} params
+ */
+function execute(text, params) {
+	if (text.includes('pg_advisory_xact_lock')) return { rows: [] };
+	if (text.includes("metadata->>'contentHash'")) {
+		const hashes = new Set(
+			[...db.rows.values()]
+				.filter((row) => row.metadata.broadcastId === params[1])
+				.map((row) => row.metadata.contentHash ?? null)
+		);
+		return { rows: [...hashes].map((hash) => ({ hash })) };
+	}
+	if (text.includes('SELECT "dedupeKey", status::text AS status, attempts')) {
+		const keys = /** @type {string[]} */ (params[0]);
+		return {
+			rows: keys.flatMap((key) => {
+				const row = db.rows.get(key);
+				return row ? [{ dedupeKey: key, status: row.status, attempts: row.attempts }] : [];
+			})
+		};
+	}
+	if (text.includes('INSERT INTO email_logs')) {
+		const keys = /** @type {string[]} */ (params[4]);
+		/** @type {{ dedupeKey: string }[]} */
+		const rows = [];
+		keys.forEach((key, index) => {
+			if (db.rows.has(key)) return;
+			db.rows.set(key, {
+				id: params[0][index],
+				dedupeKey: key,
+				status: 'PENDING',
+				attempts: 0,
+				messageId: null,
+				error: null,
+				toEmail: params[3][index],
+				metadata: JSON.parse(params[6])
+			});
+			rows.push({ dedupeKey: key });
+		});
+		return { rows };
+	}
+	if (text.includes("SET status = 'PENDING', error = NULL")) {
+		const keys = /** @type {string[]} */ (params[0]);
+		/** @type {{ id: string, dedupeKey: string, attempts: number }[]} */
+		const rows = [];
+		keys.forEach((key, index) => {
+			const row = db.rows.get(key);
+			if (!row || row.status !== 'FAILED' || row.attempts >= params[3]) return;
+			row.status = 'PENDING';
+			row.error = null;
+			row.toEmail = params[1][index];
+			rows.push({ id: row.id, dedupeKey: key, attempts: row.attempts });
+		});
+		return { rows };
+	}
+	if (text.includes('attempts = l.attempts + v.attempted')) {
+		if (db.failUpdates) throw new Error('db down');
+		const ids = /** @type {string[]} */ (params[0]);
+		ids.forEach((id, index) => {
+			const row = [...db.rows.values()].find((entry) => entry.id === id);
+			if (!row || row.status !== 'PENDING') return;
+			row.status = params[1][index];
+			row.messageId = params[2][index];
+			row.error = params[3][index];
+			row.attempts += params[4][index];
+		});
+		return { rows: [] };
+	}
+	throw new Error(`Unerwartete Anweisung: ${text}`);
+}
 
 vi.mock('./db.js', () => ({
 	/** @param {(client: any) => Promise<any>} work */
-	withWriteTransaction: async (work) =>
-		work({
-			/**
-			 * @param {string} text
-			 * @param {any[]} params
-			 */
-			query: async (text, params) => {
-				statements.push({ text, params });
-				if (text.includes('INSERT INTO email_logs')) {
-					const keys = /** @type {string[]} */ (params[4]);
-					const fresh = keys.filter((key) => !db.existing.has(key));
-					for (const key of fresh) db.existing.add(key);
-					return { rows: fresh.map((dedupeKey) => ({ dedupeKey })) };
+	withWriteTransaction: async (work) => {
+		// Wie eine echte Transaktion: bei einem Fehler zurückrollen.
+		const snapshot = new Map([...db.rows].map(([key, row]) => [key, { ...row }]));
+		try {
+			return await work({
+				/**
+				 * @param {string} text
+				 * @param {any[]} params
+				 */
+				query: async (text, params) => {
+					statements.push({ text, params });
+					return execute(text, params);
 				}
-				if (text.includes('UPDATE email_logs') && db.failUpdates) throw new Error('db down');
-				return { rows: [] };
-			}
-		})
+			});
+		} catch (error) {
+			db.rows = snapshot;
+			throw error;
+		}
+	}
 }));
 
 const { LettermintError } = await import('#lib/server/lettermint.js');
-const { batchOutcomes, broadcastErrorMessage, chunk, isFatalSendError, sendBroadcast } =
+const { ManageError, broadcastErrorMessage, chunk, isFatalSendError, sendBroadcast, sendChunk } =
 	await import('./operations.js');
-const { broadcastDedupeKey, buildMessage, createRateLimiter, isBroadcastId, parseUserIds } =
-	await import('#lib/server/broadcast.js');
+const {
+	broadcastContentHash,
+	broadcastDedupeKey,
+	buildMessage,
+	createRateLimiter,
+	isBroadcastId,
+	parseUserIds,
+	planBroadcast
+} = await import('#lib/server/broadcast.js');
 
 const BROADCAST_ID = '7d1f0c8e-3b7a-4c55-9a40-2f0b6a1e9c11';
 const CONFIG = {
@@ -41,6 +129,8 @@ const CONFIG = {
 	route: 'broadcast'
 };
 const ACTOR = { id: 'admin1', email: 'admin@konta.at' };
+/** @type {import('#lib/broadcast/render.js').BroadcastContent} */
+const CONTENT = { subject: 'Hallo {{firstName}}', mode: 'text', body: 'Hallo {{firstName}}' };
 
 /** @param {number} count */
 function recipients(count) {
@@ -50,9 +140,15 @@ function recipients(count) {
 		firstName: `Vorname${index}`,
 		lastName: 'Muster',
 		companyId: `c${index}`,
-		companyName: null
+		companyName: null,
+		marketing: true,
+		verified: true
 	}));
 }
+
+/** @param {any[]} messages */
+const accept = async (messages) =>
+	messages.map((message) => ({ messageId: `id-${message.to[0]}`, status: 'pending' }));
 
 /**
  * @param {Partial<Parameters<typeof sendBroadcast>[0]>} overrides
@@ -60,37 +156,36 @@ function recipients(count) {
 function run(overrides) {
 	return sendBroadcast({
 		broadcastId: BROADCAST_ID,
-		content: { subject: 'Hallo {{firstName}}', mode: 'text', body: 'Hallo {{firstName}}' },
+		content: CONTENT,
 		recipients: recipients(5),
 		audience: 'Test abgelaufen',
 		actor: ACTOR,
 		config: CONFIG,
-		sendBatch: async (messages) =>
-			messages.map((_, index) => ({ messageId: `m${index}`, status: 'pending' })),
+		sendBatch: accept,
 		chunkSize: 2,
+		sleep: async () => {},
 		...overrides
 	});
 }
 
-/** @returns {{ id: string, status: string, messageId: string | null, error: string | null, attempts: number }[]} */
-function updates() {
-	return statements
-		.filter((statement) => statement.text.includes('UPDATE email_logs'))
-		.flatMap(({ params }) =>
-			params[0].map((/** @type {string} */ id, /** @type {number} */ index) => ({
-				id,
-				status: params[1][index],
-				messageId: params[2][index],
-				error: params[3][index],
-				attempts: params[4][index]
-			}))
-		);
+/** @param {number} index */
+function row(index) {
+	return /** @type {Row} */ (db.rows.get(broadcastDedupeKey(BROADCAST_ID, `u${index}`)));
+}
+
+/**
+ * @param {number} status
+ * @param {string} message
+ * @param {Record<string, any>} [info]
+ */
+function lmError(status, message, info = {}) {
+	return new LettermintError(`Lettermint ${status}: ${message}`, { status, ...info });
 }
 
 beforeEach(() => {
 	statements.length = 0;
 	db.failUpdates = false;
-	db.existing = new Set();
+	db.rows = new Map();
 	vi.spyOn(console, 'info').mockImplementation(() => {});
 	vi.spyOn(console, 'error').mockImplementation(() => {});
 });
@@ -102,14 +197,16 @@ describe('rundmail: versand', () => {
 		const result = await run({
 			sendBatch: async (messages) => {
 				batches.push(messages);
-				return messages.map((message) => ({ messageId: `id-${message.to[0]}`, status: 'pending' }));
+				return accept(messages);
 			}
 		});
-		expect(result).toEqual({
+		expect(result).toMatchObject({
 			total: 5,
 			sent: 5,
 			failed: 0,
-			skipped: 0,
+			unknown: 0,
+			retried: 0,
+			alreadySent: 0,
 			unrecorded: 0,
 			error: null
 		});
@@ -129,11 +226,12 @@ describe('rundmail: versand', () => {
 		// Nie mehrere Empfänger in einer Nachricht.
 		expect(batches.flat().every((entry) => entry.to.length === 1)).toBe(true);
 
-		const insert = statements[0];
-		expect(insert.text).toContain('ON CONFLICT ("dedupeKey") DO NOTHING');
-		expect(insert.params[5]).toBe('broadcast');
-		expect(JSON.parse(insert.params[6])).toMatchObject({
+		const insert = statements.find((statement) => statement.text.includes('INSERT INTO'));
+		expect(insert?.text).toContain('ON CONFLICT ("dedupeKey") DO NOTHING');
+		expect(insert?.params[5]).toBe('broadcast');
+		expect(JSON.parse(insert?.params[6])).toMatchObject({
 			broadcastId: BROADCAST_ID,
+			contentHash: broadcastContentHash(CONTENT),
 			subject: 'Hallo {{firstName}}',
 			mode: 'text',
 			audience: 'Test abgelaufen',
@@ -141,65 +239,271 @@ describe('rundmail: versand', () => {
 			adminEmail: 'admin@konta.at',
 			source: 'konta-admin'
 		});
-		expect(JSON.stringify(insert.params)).not.toContain('lm_secret');
-
-		const rows = updates();
-		expect(rows).toHaveLength(5);
-		expect(rows.every((row) => row.status === 'SENT' && row.attempts === 1)).toBe(true);
-		expect(rows[0].messageId).toBe('id-user0@example.at');
+		expect(JSON.stringify(statements.map((statement) => statement.params))).not.toContain(
+			'lm_secret'
+		);
+		expect([...db.rows.values()].every((entry) => entry.status === 'SENT')).toBe(true);
+		expect(row(0)).toMatchObject({ attempts: 1, messageId: 'id-user0@example.at' });
 	});
 
-	it('schickt nichts doppelt, wenn dieselbe Rundmail zweimal abgeschickt wird', async () => {
-		const sendBatch = vi.fn(async (/** @type {any[]} */ messages) =>
-			messages.map((_, index) => ({ messageId: `m${index}`, status: 'pending' }))
-		);
+	it('schickt nichts doppelt, wenn dieselbe Rundmail noch einmal abgeschickt wird', async () => {
+		const sendBatch = vi.fn(accept);
 		await run({ sendBatch });
 		expect(sendBatch).toHaveBeenCalledTimes(3);
 		sendBatch.mockClear();
 		const again = await run({ sendBatch });
 		expect(sendBatch).not.toHaveBeenCalled();
-		expect(again).toMatchObject({ sent: 0, failed: 0, skipped: 5 });
+		expect(again).toMatchObject({ sent: 0, failed: 0, unknown: 0, alreadySent: 5 });
 	});
 
-	it('übernimmt bei Teilannahme die angenommenen und macht mit dem nächsten Batch weiter', async () => {
+	it('lehnt dieselbe Rundmail-ID mit anderem Inhalt ab und schickt nichts', async () => {
+		await run({});
+		const sendBatch = vi.fn(accept);
+		const before = statements.length;
+		await expect(
+			run({ sendBatch, content: { ...CONTENT, body: 'Anderer Text' } })
+		).rejects.toBeInstanceOf(ManageError);
+		expect(sendBatch).not.toHaveBeenCalled();
+		const later = statements.slice(before);
+		expect(later.some((statement) => statement.text.includes('INSERT INTO'))).toBe(false);
+		// Auch neue Empfänger bekommen unter dieser ID keinen anderen Inhalt.
+		await expect(
+			run({ sendBatch, recipients: recipients(7).slice(5), content: { ...CONTENT, subject: 'X' } })
+		).rejects.toBeInstanceOf(ManageError);
+		expect(db.rows.size).toBe(5);
+	});
+
+	it('erneuter Versuch schickt nur Fehlgeschlagene, mit demselben Idempotency-Key', async () => {
+		const first = await run({
+			sendBatch: async (messages) => {
+				const bad = messages.findIndex((message) => message.to[0] === 'user1@example.at');
+				if (bad >= 0) {
+					throw lmError(422, 'Recipient rejected', {
+						code: 'VALIDATION_ERROR',
+						accepted: messages.slice(0, bad).map((_, index) => ({ index, messageId: `m${index}` })),
+						acceptedListed: true
+					});
+				}
+				return accept(messages);
+			}
+		});
+		expect(first).toMatchObject({ sent: 4, failed: 1, retryable: 1 });
+		expect(row(1)).toMatchObject({ status: 'FAILED', attempts: 1 });
+
+		/** @type {any[]} */
+		const sentAgain = [];
+		const retry = await run({
+			sendBatch: async (messages) => {
+				sentAgain.push(...messages);
+				return accept(messages);
+			}
+		});
+		expect(sentAgain.map((message) => message.idempotency_key)).toEqual([
+			broadcastDedupeKey(BROADCAST_ID, 'u1')
+		]);
+		expect(retry).toMatchObject({ sent: 1, failed: 0, retried: 1, alreadySent: 4 });
+		expect(row(1)).toMatchObject({ status: 'SENT', attempts: 2, error: null });
+	});
+
+	it('nimmt beim erneuten Versuch neue Empfänger dazu, aber keine offenen', async () => {
+		await run({ recipients: recipients(3) });
+		row(2).status = 'PENDING';
+		row(2).error = 'Unklar, ob angenommen: Lettermint 500';
+		const sendBatch = vi.fn(accept);
+		const result = await run({ sendBatch, recipients: recipients(5) });
+		expect(sendBatch.mock.calls.flat(2).map((message) => message.to[0])).toEqual([
+			'user3@example.at',
+			'user4@example.at'
+		]);
+		expect(result).toMatchObject({ sent: 2, alreadySent: 2, inProgress: 1 });
+		expect(row(2).status).toBe('PENDING');
+	});
+
+	it('versucht eine Zeile höchstens dreimal', async () => {
+		const reject = vi.fn(async () => {
+			throw lmError(401, 'Unauthenticated.');
+		});
+		await run({ recipients: recipients(1), sendBatch: reject });
+		await run({ recipients: recipients(1), sendBatch: reject });
+		const third = await run({ recipients: recipients(1), sendBatch: reject });
+		expect(third).toMatchObject({ failed: 1, retryable: 0 });
+		expect(row(0)).toMatchObject({ status: 'FAILED', attempts: 3 });
+		reject.mockClear();
+		const fourth = await run({ recipients: recipients(1), sendBatch: reject });
+		expect(reject).not.toHaveBeenCalled();
+		expect(fourth).toMatchObject({ sent: 0, exhausted: 1 });
+	});
+
+	it('macht nach einer abgelehnten Mail mit dem Rest des Batches weiter', async () => {
+		/** @type {string[][]} */
+		const calls = [];
+		const result = await run({
+			chunkSize: 4,
+			recipients: recipients(4),
+			sendBatch: async (messages) => {
+				calls.push(messages.map((message) => message.to[0]));
+				const bad = messages.findIndex((message) => message.to[0] === 'user1@example.at');
+				if (bad >= 0) {
+					throw lmError(422, 'Invalid recipient', {
+						code: 'VALIDATION_ERROR',
+						accepted: [{ index: 0, messageId: 'early' }],
+						acceptedListed: true
+					});
+				}
+				return accept(messages);
+			}
+		});
+		expect(calls).toEqual([
+			['user0@example.at', 'user1@example.at', 'user2@example.at', 'user3@example.at'],
+			['user2@example.at', 'user3@example.at']
+		]);
+		expect(result).toMatchObject({ sent: 3, failed: 1 });
+		expect(row(0)).toMatchObject({ status: 'SENT', messageId: 'early' });
+		expect(row(1)).toMatchObject({ status: 'FAILED', error: 'Lettermint 422: Invalid recipient' });
+		expect(row(3)).toMatchObject({ status: 'SENT', messageId: 'id-user3@example.at' });
+	});
+
+	it('findet die abgelehnte Mail auch über Feldfehler', async () => {
 		let call = 0;
 		const result = await run({
+			chunkSize: 3,
+			recipients: recipients(3),
 			sendBatch: async (messages) => {
 				call += 1;
 				if (call === 1) {
-					throw new LettermintError('Lettermint 422 VALIDATION_ERROR: Invalid recipient', {
-						status: 422,
-						accepted: [{ index: 0, messageId: 'early' }]
+					throw lmError(422, 'The given data was invalid.', {
+						fields: { '2.to': ['The to.0 field must be a valid email address.'] }
 					});
 				}
-				return messages.map((_, index) => ({ messageId: `m${call}-${index}`, status: 'pending' }));
+				return accept(messages);
 			}
 		});
-		expect(result).toMatchObject({ sent: 4, failed: 1, skipped: 0 });
-		expect(result.error).toContain('Invalid recipient');
-		const rows = updates();
-		expect(rows[0]).toMatchObject({ status: 'SENT', messageId: 'early' });
-		expect(rows[1]).toMatchObject({ status: 'FAILED', messageId: null, attempts: 1 });
+		expect(result).toMatchObject({ sent: 2, failed: 1 });
+		expect(row(2).error).toBe(
+			'Lettermint 422: 2.to: The to.0 field must be a valid email address.'
+		);
+	});
+
+	it('markiert den Rest als nicht versucht, wenn unklar ist, welche Mail scheiterte', async () => {
+		const sendBatch = vi.fn(async () => {
+			throw lmError(422, 'Something odd');
+		});
+		const result = await run({ chunkSize: 5, sendBatch });
+		expect(sendBatch).toHaveBeenCalledTimes(1);
+		expect(result).toMatchObject({ sent: 0, failed: 5, retryable: 5 });
+		expect(row(0)).toMatchObject({
+			status: 'FAILED',
+			attempts: 0,
+			error: 'Nicht versucht: Lettermint 422: Something odd'
+		});
+	});
+
+	it('wiederholt bei offenem Ausgang denselben Batch mit denselben Keys', async () => {
+		const sleep = vi.fn(async () => {});
+		/** @type {(string | undefined)[][]} */
+		const keys = [];
+		let call = 0;
+		const result = await run({
+			sleep,
+			sendBatch: async (messages) => {
+				call += 1;
+				keys.push(messages.map((message) => message.idempotency_key));
+				if (call === 1) {
+					throw new LettermintError('Lettermint antwortet nicht (Zeitüberschreitung).', {
+						status: 0,
+						code: 'TIMEOUT'
+					});
+				}
+				return accept(messages);
+			}
+		});
+		expect(keys[0]).toEqual(keys[1]);
+		expect(sleep).toHaveBeenCalledTimes(1);
+		expect(result).toMatchObject({ sent: 5, failed: 0, unknown: 0 });
+	});
+
+	it('lässt Mails mit bleibend offenem Ausgang PENDING und versucht den Rest nicht', async () => {
+		const sendBatch = vi.fn(async () => {
+			throw new LettermintError('Lettermint antwortet nicht (Zeitüberschreitung).', {
+				status: 0,
+				code: 'TIMEOUT'
+			});
+		});
+		const result = await run({ sendBatch, retryDelays: [1, 1] });
+		expect(sendBatch).toHaveBeenCalledTimes(3);
+		expect(result).toMatchObject({ sent: 0, unknown: 2, failed: 3, retryable: 3 });
+		expect(row(0)).toMatchObject({ status: 'PENDING', attempts: 1 });
+		expect(row(0).error).toMatch(/^Unklar, ob angenommen: /);
+		expect(row(2)).toMatchObject({ status: 'FAILED', attempts: 0 });
+		expect(row(2).error).toMatch(/^Nicht versucht: /);
+
+		// Erneuter Versuch: nur die nicht versuchten, nie die unklaren.
+		const retry = vi.fn(accept);
+		const again = await run({ sendBatch: retry });
+		expect(retry.mock.calls.flat(2).map((message) => message.to[0])).toEqual([
+			'user2@example.at',
+			'user3@example.at',
+			'user4@example.at'
+		]);
+		expect(again).toMatchObject({ sent: 3, inProgress: 2 });
+	});
+
+	it('wertet 409 nach einem Serverfehler aus: Konflikte unklar, Rest geht raus', async () => {
+		let call = 0;
+		/** @type {string[][]} */
+		const calls = [];
+		const result = await run({
+			chunkSize: 3,
+			recipients: recipients(3),
+			sendBatch: async (messages) => {
+				call += 1;
+				calls.push(messages.map((message) => message.to[0]));
+				if (call === 1) throw lmError(500, 'Internal error', { code: 'INTERNAL_ERROR' });
+				if (call === 2) {
+					throw lmError(409, 'Idempotency conflict', {
+						code: 'IDEMPOTENCY_CONFLICT',
+						conflicts: [{ index: 0, key: null, outcomeUnknown: true }]
+					});
+				}
+				return accept(messages);
+			}
+		});
+		expect(calls).toEqual([
+			['user0@example.at', 'user1@example.at', 'user2@example.at'],
+			['user0@example.at', 'user1@example.at', 'user2@example.at'],
+			['user1@example.at', 'user2@example.at']
+		]);
+		expect(result).toMatchObject({ sent: 2, unknown: 1, failed: 0 });
+		expect(row(0).status).toBe('PENDING');
+	});
+
+	it('409 ohne Angaben: alle unklar, Rest nicht versucht', async () => {
+		const sendBatch = vi.fn(async () => {
+			throw lmError(409, 'Another request with the same idempotency key is being processed.');
+		});
+		const result = await run({ sendBatch });
+		expect(sendBatch).toHaveBeenCalledTimes(1);
+		expect(result).toMatchObject({ unknown: 2, failed: 3 });
 	});
 
 	it('bricht nach einem schweren Fehler ab und markiert den Rest, ohne ihn zu versuchen', async () => {
 		const sendBatch = vi.fn(async () => {
-			throw new LettermintError('Lettermint 401: Unauthenticated.', { status: 401 });
+			throw lmError(401, 'Unauthenticated.');
 		});
 		const result = await run({ sendBatch });
 		expect(sendBatch).toHaveBeenCalledTimes(1);
 		expect(result).toMatchObject({ sent: 0, failed: 5 });
-		const rows = updates();
-		expect(rows.every((row) => row.status === 'FAILED')).toBe(true);
-		expect(rows.slice(2).every((row) => row.attempts === 0)).toBe(true);
-		expect(rows[4].error).toBe('Nicht versucht: Lettermint 401: Unauthenticated.');
+		expect(row(0)).toMatchObject({ status: 'FAILED', attempts: 1 });
+		expect(row(4)).toMatchObject({
+			status: 'FAILED',
+			attempts: 0,
+			error: 'Nicht versucht: Lettermint 401: Unauthenticated.'
+		});
 	});
 
 	it('meldet, wenn sich der Status nicht speichern lässt, und versucht keine weiteren Batches', async () => {
 		db.failUpdates = true;
-		const sendBatch = vi.fn(async (/** @type {any[]} */ messages) =>
-			messages.map((_, index) => ({ messageId: `m${index}`, status: 'pending' }))
-		);
+		const sendBatch = vi.fn(accept);
 		const result = await run({ sendBatch });
 		expect(sendBatch).toHaveBeenCalledTimes(1);
 		expect(result).toMatchObject({ sent: 0, failed: 0, unrecorded: 5 });
@@ -210,28 +514,119 @@ describe('rundmail: versand', () => {
 		);
 	});
 
-	it('wertet Batch-Ergebnisse und Fehler aus', () => {
-		const items = [{ logId: 'a' }, { logId: 'b' }];
-		expect(
-			batchOutcomes(items, {
-				results: [
-					{ messageId: 'm1', status: 'pending' },
-					{ messageId: 'm2', status: 'pending' }
-				]
-			}).map((outcome) => outcome.status)
-		).toEqual(['SENT', 'SENT']);
-		const unknown = batchOutcomes(items, { error: new Error('secret stack') });
-		expect(unknown.every((outcome) => outcome.status === 'FAILED')).toBe(true);
-		expect(unknown[0].error).toBe('Interner Fehler beim Versand.');
-		expect(broadcastErrorMessage(new Error('secret'))).toBe('Interner Fehler beim Versand.');
+	it('rendert erst pro Batch, nie alle Mails auf einmal', async () => {
+		const rendered = new Set();
+		const list = recipients(5).map((recipient) => {
+			const { firstName, ...rest } = recipient;
+			return Object.defineProperty({ ...rest, firstName: '' }, 'firstName', {
+				get() {
+					rendered.add(recipient.id);
+					return firstName;
+				}
+			});
+		});
+		/** @type {number[]} */
+		const seen = [];
+		await run({
+			recipients: list,
+			sendBatch: async (messages) => {
+				seen.push(rendered.size);
+				return accept(messages);
+			}
+		});
+		expect(seen).toEqual([2, 4, 5]);
+	});
+});
 
+describe('rundmail: ein batch', () => {
+	/** @param {number} count */
+	function items(count) {
+		return Array.from({ length: count }, (_, index) => ({
+			logId: `l${index}`,
+			dedupeKey: `k${index}`,
+			message: { from: 'a@b.at', to: [`r${index}@b.at`], subject: 'S', text: 'T' }
+		}));
+	}
+
+	it('endet auch, wenn jede Mail abgelehnt wird', async () => {
+		const sendBatch = vi.fn(async () => {
+			throw lmError(422, 'Invalid recipient', { acceptedListed: true });
+		});
+		const { outcomes } = await sendChunk(items(20), sendBatch, { maxRejected: 3 });
+		expect(sendBatch).toHaveBeenCalledTimes(3);
+		expect(outcomes.slice(0, 3).map((outcome) => [outcome.status, outcome.attempted])).toEqual([
+			['FAILED', 1],
+			['FAILED', 1],
+			['FAILED', 1]
+		]);
+		expect(outcomes.slice(3).every((outcome) => outcome.attempted === 0)).toBe(true);
+		expect(outcomes[3].error).toBe('Nicht versucht: 3 Mails in diesem Batch abgelehnt.');
+	});
+
+	it('ordnet Konflikte auch über den Idempotency-Key zu', async () => {
+		let call = 0;
+		const { outcomes, abort } = await sendChunk(items(3), async (messages) => {
+			call += 1;
+			if (call === 1) {
+				throw lmError(409, 'conflict', {
+					code: 'IDEMPOTENCY_CONFLICT',
+					conflicts: [{ index: null, key: 'k2', outcomeUnknown: false }]
+				});
+			}
+			return messages.map((_, index) => ({ messageId: `m${index}`, status: 'pending' }));
+		});
+		expect(outcomes.map((outcome) => outcome.status)).toEqual(['SENT', 'SENT', 'UNKNOWN']);
+		expect(abort).toBeNull();
+	});
+
+	it('eigene Fehler gelten nicht als unklar und verraten nichts', async () => {
+		const { outcomes, abort } = await sendChunk(items(2), async () => {
+			throw new Error('secret stack');
+		});
+		expect(outcomes.every((outcome) => outcome.status === 'FAILED')).toBe(true);
+		expect(outcomes[0].error).toBe('Interner Fehler beim Versand.');
+		expect(abort).toBe('Interner Fehler beim Versand.');
+	});
+
+	it('teilt Fehler ein', () => {
+		expect(broadcastErrorMessage(new Error('secret'))).toBe('Interner Fehler beim Versand.');
 		expect(isFatalSendError(new LettermintError('x', { status: 422 }))).toBe(false);
-		expect(isFatalSendError(new LettermintError('x', { status: 409 }))).toBe(false);
+		expect(isFatalSendError(new LettermintError('x', { status: 413 }))).toBe(false);
 		expect(isFatalSendError(new LettermintError('x', { status: 401 }))).toBe(true);
 		expect(isFatalSendError(new LettermintError('x', { status: 429 }))).toBe(true);
-		expect(isFatalSendError(new LettermintError('x', { status: 0 }))).toBe(true);
 		expect(isFatalSendError(new Error('x'))).toBe(true);
 		expect(chunk([1, 2, 3, 4, 5], 2)).toEqual([[1, 2], [3, 4], [5]]);
+	});
+});
+
+describe('rundmail: plan und inhalt', () => {
+	it('plant neue, erneute und übersprungene Zeilen', () => {
+		const plan = planBroadcast(
+			['a', 'b', 'c', 'd', 'e', 'f'],
+			[
+				{ dedupeKey: 'b', status: 'SENT', attempts: 1 },
+				{ dedupeKey: 'c', status: 'FAILED', attempts: 1 },
+				{ dedupeKey: 'd', status: 'FAILED', attempts: 3 },
+				{ dedupeKey: 'e', status: 'PENDING', attempts: 1 },
+				{ dedupeKey: 'f', status: 'FAILED', attempts: 0 }
+			]
+		);
+		expect(plan).toEqual({
+			insert: ['a'],
+			claim: ['c', 'f'],
+			alreadySent: 1,
+			inProgress: 1,
+			exhausted: 1
+		});
+	});
+
+	it('Fingerabdruck hängt an Format, Betreff und Inhalt', () => {
+		const base = broadcastContentHash(CONTENT);
+		expect(base).toMatch(/^[0-9a-f]{64}$/);
+		expect(broadcastContentHash({ ...CONTENT })).toBe(base);
+		expect(broadcastContentHash({ ...CONTENT, mode: 'html' })).not.toBe(base);
+		expect(broadcastContentHash({ ...CONTENT, subject: 'Hallo' })).not.toBe(base);
+		expect(broadcastContentHash({ ...CONTENT, body: 'Hallo {{firstName}}!' })).not.toBe(base);
 	});
 });
 

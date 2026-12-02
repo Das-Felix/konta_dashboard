@@ -115,13 +115,24 @@ GRANT SELECT (id, "companyId", plan, status, "lastSyncSource", "stripeSubscripti
 		"stripeSyncedAt", "lastSyncSource", "updatedAt")
 	ON company_subscriptions TO konta_dashboard_manage;
 GRANT INSERT ON company_audit_logs TO konta_dashboard_manage;
--- Rundmail (/rundmail): Zeilen anlegen und ihren Versandstatus setzen.
-GRANT SELECT (id, "dedupeKey", status),
+-- Rundmail (/rundmail): Zeilen anlegen, fehlgeschlagene erneut beanspruchen,
+-- Versandstatus setzen, Inhalt einer Rundmail-ID prüfen (metadata.contentHash).
+GRANT SELECT (id, "dedupeKey", type, status, attempts, metadata),
 	INSERT (id, "userId", "companyId", "toEmail", type, "dedupeKey", status, attempts,
 		metadata, "createdAt", "updatedAt"),
-	UPDATE (status, attempts, "messageId", error, "sentAt", "updatedAt")
+	UPDATE (status, attempts, "messageId", error, "sentAt", "toEmail", "updatedAt")
 	ON email_logs TO konta_dashboard_manage;
 ```
+
+Spaltenrechte begrenzen nur Spalten, keine Zeilen: technisch könnte die Rolle
+Status und Fehlertext auch von Mails der App in `email_logs` ändern. Der Code
+filtert jede Änderung auf die eigenen Zeilen (`dedupeKey` der Rundmail,
+`type = 'broadcast'`, eigene IDs). Wer das hart absichern will, nimmt Row
+Level Security, etwa `ALTER TABLE email_logs ENABLE ROW LEVEL SECURITY` mit
+`CREATE POLICY rundmail ON email_logs TO konta_dashboard_manage USING (type =
+'broadcast') WITH CHECK (type = 'broadcast')` und einer Lese-Policy für
+`konta_dashboard`. Vorher prüfen, mit welcher Rolle die App schreibt: nur der
+Eigentümer der Tabelle und Rollen mit `BYPASSRLS` sind davon ausgenommen.
 
 Dann `DATABASE_WRITE_URL` mit dieser Rolle und `MANAGE_EMAILS` setzen.
 `TWO_FACTOR_SECRET_KEY` muss gesetzt sein, und das eigene Konta-Konto braucht
@@ -154,6 +165,14 @@ die nicht mehr im Test sind.
   Mails pro Anfrage, eine Mail pro Empfänger). Lettermint hängt dort selbst
   einen Abmeldelink an und überspringt abgemeldete oder gesperrte Adressen.
   Höchstens 5000 Empfänger pro Rundmail.
+- **Erneut senden:** ein Entwurf behält seine `broadcastId`, bis du nach dem
+  Versand „Neue Rundmail“ wählst (das leert Betreff, Inhalt und einzelne
+  Änderungen). Gab es Fehlgeschlagene, wird aus dem Knopf „Fehlgeschlagene
+  erneut senden“ (mit frischem Code): es gehen nur Mails dieser Rundmail
+  raus, die `FAILED` sind (höchstens 3 Versuche pro Empfänger), dazu
+  Empfänger, die inzwischen dazugekommen sind. Wer die Mail schon hat oder
+  bei wem sie noch offen ist, bekommt sie nicht noch einmal. Ist alles
+  verschickt, gibt es keinen Senden-Knopf mehr, nur „Neue Rundmail“.
 
 ### Sicherheitskonzept
 
@@ -161,35 +180,66 @@ Wie bei der [Verwaltung](#sicherheitskonzept): nur `MANAGE_EMAILS` (sonst
 404), 2FA Pflicht, ein frischer TOTP-Code für jeden Versand, eigene
 Schreibrolle, eine Verbindung pro Transaktion, nicht über MCP. Dazu:
 
-1. **Empfänger nur als IDs:** das Formular schickt die Liste der User-IDs und
-   die erwartete Anzahl. Der Server liest Adressen und Namen selbst aus der
-   Datenbank. Passt die Anzahl nicht (Konto gelöscht, unbekannte ID), geht
-   nichts raus.
+1. **Empfänger nur als IDs:** das Formular schickt die Liste der User-IDs, die
+   erwartete Anzahl, die Filterwerte und welche Konten einzeln hinzugefügt
+   wurden. Der Server liest Adressen, Namen, Marketing-Einwilligung und
+   Bestätigung selbst aus der Datenbank. Passt die Anzahl nicht (Konto
+   gelöscht, unbekannte ID) oder erfüllt ein nicht einzeln hinzugefügtes
+   Konto „Nur mit Marketing-Einwilligung“ oder „Nur bestätigte E-Mail“
+   inzwischen nicht mehr, geht nichts raus und die Seite lädt den aktuellen
+   Stand. Die Beschreibung der Auswahl im Protokoll baut der Server aus den
+   geprüften Filterwerten. Alle Prüfungen laufen vor dem Code: was daran
+   scheitert, verbraucht keinen.
 2. **Erst protokollieren, dann senden:** pro Empfänger entsteht vorab in einer
    Transaktion eine Zeile in `email_logs` (`type = 'broadcast'`, Status
-   `PENDING`, `dedupeKey = broadcast:<broadcastId>:<userId>`, Admin, Betreff
-   und Auswahl in `metadata`). Die `broadcastId` entsteht beim Laden der
-   Seite. Wird dieselbe Seite zweimal abgeschickt, gibt es keine neuen Zeilen
-   und damit keine zweite Mail. Der `dedupeKey` ist auch der Idempotency-Key
-   bei Lettermint.
-3. **Status pro Batch:** nach jeder Anfrage an Lettermint `SENT` mit
-   Message-ID oder `FAILED` mit kurzer Meldung. Angenommene Mails aus einem
-   teilweise gescheiterten Batch zählen als versendet. Nach einem Fehler, bei
-   dem weitere Anfragen sinnlos sind (Token, Drosselung, Serverfehler), wird
-   der Rest als `FAILED` markiert, ohne ihn zu versuchen. Lässt sich der
-   Status nicht speichern, stoppt der Versand und eine Logzeile
-   `BROADCAST STATUS NOT RECORDED` nennt `broadcastId` und Message-IDs.
-4. **Protokoll:** `company_audit_logs` gilt pro Unternehmen und passt nicht
+   `PENDING`, `dedupeKey = broadcast:<broadcastId>:<userId>`, Admin, Betreff,
+   Auswahl und `contentHash` in `metadata`). Der `dedupeKey` ist auch der
+   Idempotency-Key bei Lettermint. Die App fasst diese Zeilen nie an (sie
+   versucht nur Zeilen erneut, die sie mit demselben `dedupeKey` selbst
+   verschickt).
+3. **Eine ID, ein Inhalt:** `contentHash` ist SHA-256 über Format, Betreff und
+   Inhalt. Kommt dieselbe `broadcastId` mit anderem Inhalt, wird abgelehnt.
+   Mit gleichem Inhalt ist es ein erneuter Versuch: neue Empfänger bekommen
+   eine Zeile, Zeilen `FAILED` mit weniger als 3 Versuchen werden in
+   derselben Transaktion auf `PENDING` gesetzt (beansprucht) und mit
+   demselben Idempotency-Key noch einmal geschickt, alles andere wird
+   übersprungen. Eine Advisory-Sperre pro `broadcastId` hält zwei
+   gleichzeitige Versände auseinander.
+4. **Status pro Batch:** nach jeder Anfrage an Lettermint `SENT` mit
+   Message-ID oder `FAILED` mit kurzer Meldung. Lettermint nimmt Mails im
+   Batch der Reihe nach an: angenommene zählen als versendet, eine
+   abgelehnte Mail (etwa ungültige Adresse) wird `FAILED` und der Rest des
+   Batches geht gleich noch einmal raus (höchstens 10 Ablehnungen pro Batch).
+   Lässt sich nicht sagen, welche Mail abgelehnt wurde, ist der Rest
+   „Nicht versucht“. Nach Fehlern, bei denen weitere Anfragen sinnlos sind
+   (Token, Rechte, Drosselung), wird der Rest als `FAILED` „Nicht versucht“
+   markiert, ohne Versuch zu zählen. Lässt sich der Status nicht speichern,
+   stoppt der Versand und eine Logzeile `BROADCAST STATUS NOT RECORDED` nennt
+   `broadcastId` und Message-IDs.
+5. **Unklarer Ausgang:** bei Zeitüberschreitung, Netzwerkfehler, Serverfehler
+   (5xx) oder einer unlesbaren Antwort kann Lettermint die Mails trotzdem
+   angenommen haben. Dann geht derselbe Batch mit denselben Keys bis zu
+   zweimal erneut raus (Lettermint liefert für schon angenommene Mails das
+   ursprüngliche Ergebnis). Meldet Lettermint dabei 409 für einzelne Keys
+   (nach einem 5xx bleibt ein Key 24 Stunden gesperrt), sind genau diese
+   unklar und der Rest geht raus. Bleibt der Ausgang offen, bleiben die
+   Zeilen `PENDING` mit „Unklar, ob angenommen: …“ in `error`, zählen als
+   „unklar“ (nicht als fehlgeschlagen) und der Rest der Rundmail ist „Nicht
+   versucht“. Unklare Zeilen werden bewusst nie automatisch erneut gesendet:
+   bitte in Lettermint prüfen, ob die Mail raus ist.
+6. **Protokoll:** `company_audit_logs` gilt pro Unternehmen und passt nicht
    zu einer Rundmail. Das Protokoll sind die `email_logs`-Zeilen (auch unter
    `/mails` mit Typ „Rundmail“ und in der Zeitleiste der Konten) und eine
    Logzeile `[verwaltung]` mit Admin, `broadcastId`, Betreff und Zahlen.
 
-Grenzen: der Inhalt der Mail wird nicht gespeichert, nur Betreff, Format und
-Auswahl. Die Drosselung der Testmails liegt wie die der Codes im Speicher des
-Prozesses (eine Instanz). Der Versand läuft innerhalb der Anfrage, bei 5000
-Empfängern also eine Weile; ein Proxy-Zeitlimit davor sollte großzügig sein.
-Bricht die Anfrage ab, zeigt „Bisherige Rundmails“ den Stand (hängende Zeilen
-erscheinen unter `/mails` als „Hängt“).
+Grenzen: der Inhalt der Mail wird nicht gespeichert, nur Betreff, Format,
+Auswahl und sein Fingerabdruck. Die Drosselung der Testmails liegt wie die
+der Codes im Speicher des Prozesses (eine Instanz). Der Versand läuft
+innerhalb der Anfrage, bei 5000 Empfängern also eine Weile; ein
+Proxy-Zeitlimit davor sollte großzügig sein. Kommt die Antwort nicht an,
+bleibt die Seite stehen und sagt, dass der Versand noch laufen kann;
+„Bisherige Rundmails“ zeigt den Stand, ein erneuter Klick ist ein sicherer
+erneuter Versuch (hängende Zeilen erscheinen unter `/mails` als „Hängt“).
 
 ### Einrichtung
 
@@ -198,7 +248,12 @@ erscheinen unter `/mails` als „Hängt“).
 `LETTERMINT_BROADCAST_ROUTE` (Slug der Broadcast-Route, Standard `broadcast`)
 und `BROADCAST_REPLY_TO`. Dazu `DATABASE_WRITE_URL`, `MANAGE_EMAILS` und
 `TWO_FACTOR_SECRET_KEY` wie für die Verwaltung und die Rechte auf
-`email_logs` unten.
+`email_logs` oben.
+
+Das Formular geht als `multipart/form-data` an den Server. Mit 5000
+Empfängern und viel HTML kann es größer werden als die 512 KB, die
+`adapter-node` standardmäßig annimmt. Dann `BODY_SIZE_LIMIT=2M` setzen (gilt
+für alle Anfragen).
 
 ## Einrichtung
 

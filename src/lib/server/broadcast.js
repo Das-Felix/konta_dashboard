@@ -4,6 +4,7 @@
  * `manage/operations.js`.
  */
 
+import { createHash } from 'node:crypto';
 import {
 	BROADCAST_FROM,
 	BROADCAST_REPLY_TO,
@@ -20,6 +21,12 @@ export const BROADCAST_CHUNK_SIZE = 100;
 
 /** `email_logs.type` für Rundmails. */
 export const BROADCAST_TYPE = 'broadcast';
+
+/**
+ * So oft wird eine Zeile höchstens an Lettermint übergeben (erster Versand
+ * und erneute Versuche zusammen). Danach bleibt sie `FAILED`.
+ */
+export const MAX_BROADCAST_ATTEMPTS = 3;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const USER_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
@@ -108,6 +115,59 @@ export function parseUserIds(raw, max = MAX_RECIPIENTS) {
  */
 export function broadcastDedupeKey(broadcastId, userId) {
 	return `broadcast:${broadcastId}:${userId}`;
+}
+
+/**
+ * Fingerabdruck des Inhalts (SHA-256 über Format, Betreff und Text). Steht in
+ * `metadata.contentHash` jeder Zeile und bindet die `broadcastId` an genau
+ * diesen Inhalt: ein erneuter Versand mit derselben ID und anderem Inhalt
+ * wird abgelehnt.
+ *
+ * @param {import('#lib/broadcast/render.js').BroadcastContent} content
+ * @returns {string}
+ */
+export function broadcastContentHash(content) {
+	return createHash('sha256')
+		.update(JSON.stringify([content.mode, content.subject, content.body]))
+		.digest('hex');
+}
+
+/**
+ * @typedef {Object} ExistingRow
+ * @property {string} dedupeKey
+ * @property {string} status
+ * @property {number} attempts
+ *
+ * @typedef {Object} BroadcastPlan
+ * @property {string[]} insert Empfänger ohne Zeile: neu anlegen und senden
+ * @property {string[]} claim Zeilen `FAILED` mit Versuchen übrig: erneut senden
+ * @property {number} alreadySent schon `SENT` (oder `SKIPPED`): nichts tun
+ * @property {number} inProgress noch `PENDING` (läuft gerade oder unklar): nichts tun
+ * @property {number} exhausted `FAILED` ohne Versuche übrig: nichts tun
+ */
+
+/**
+ * Was ein Versand mit diesen Keys tun würde. Dieselbe Rechnung prüft die
+ * Seite vor dem Code (Lese-Pool) und `sendBroadcast` in der Transaktion.
+ *
+ * @param {string[]} keys `dedupeKey` pro Empfänger
+ * @param {ExistingRow[]} existing schon vorhandene Zeilen dieser Keys
+ * @param {number} [maxAttempts]
+ * @returns {BroadcastPlan}
+ */
+export function planBroadcast(keys, existing, maxAttempts = MAX_BROADCAST_ATTEMPTS) {
+	const rows = new Map(existing.map((row) => [row.dedupeKey, row]));
+	/** @type {BroadcastPlan} */
+	const plan = { insert: [], claim: [], alreadySent: 0, inProgress: 0, exhausted: 0 };
+	for (const key of keys) {
+		const row = rows.get(key);
+		if (!row) plan.insert.push(key);
+		else if (row.status === 'FAILED' && row.attempts < maxAttempts) plan.claim.push(key);
+		else if (row.status === 'FAILED') plan.exhausted += 1;
+		else if (row.status === 'PENDING') plan.inProgress += 1;
+		else plan.alreadySent += 1;
+	}
+	return plan;
 }
 
 /**

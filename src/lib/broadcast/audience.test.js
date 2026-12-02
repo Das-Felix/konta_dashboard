@@ -3,11 +3,15 @@ import {
 	AUDIENCE_PRESETS,
 	DEFAULT_FILTER,
 	audienceGroup,
+	conditionViolations,
 	describeFilter,
 	isSelected,
 	matchesFilter,
 	matchesSearch,
-	selectRecipients
+	parseFilter,
+	pruneIds,
+	selectRecipients,
+	toggleUser
 } from './audience.js';
 
 const NOW = new Date('2026-12-02T12:00:00Z');
@@ -126,5 +130,77 @@ describe('rundmail: empfänger', () => {
 		expect(matchesSearch(entry, 'cm123')).toBe(true);
 		expect(matchesSearch(entry, 'cm12')).toBe(false);
 		expect(matchesSearch(entry, '')).toBe(true);
+	});
+
+	it('Entfernt bleibt draußen, hinzugefügt bleibt drin, auch beim Filterwechsel', () => {
+		const entry = user({ id: 'x', group: 'trial' });
+		const other = { ...DEFAULT_FILTER, groups: /** @type {any[]} */ (['paying']) };
+		const trial = { ...DEFAULT_FILTER, groups: /** @type {any[]} */ (['trial']) };
+		const removed = new Set();
+		const added = new Set();
+
+		// Über die Suche hinzugefügt, dann bei passendem Filter entfernt.
+		toggleUser(entry, other, removed, added);
+		expect(isSelected(entry, other, removed, added)).toBe(true);
+		toggleUser(entry, trial, removed, added);
+		expect(isSelected(entry, trial, removed, added)).toBe(false);
+		expect(isSelected(entry, other, removed, added)).toBe(false);
+
+		// Im Filter entfernt, bei anderem Filter wieder hinzugefügt.
+		removed.clear();
+		added.clear();
+		toggleUser(entry, trial, removed, added);
+		expect(isSelected(entry, trial, removed, added)).toBe(false);
+		toggleUser(entry, other, removed, added);
+		expect(isSelected(entry, other, removed, added)).toBe(true);
+		expect(isSelected(entry, trial, removed, added)).toBe(true);
+	});
+
+	it('räumt IDs gelöschter Konten weg', () => {
+		const ids = new Set(['a', 'gone']);
+		pruneIds(ids, [user({ id: 'a' })]);
+		expect([...ids]).toEqual(['a']);
+	});
+
+	it('liest den Filter aus dem Formular streng', () => {
+		expect(
+			parseFilter({
+				groups: 'trial_expired,canceled,canceled',
+				marketingOnly: '1',
+				verifiedOnly: '0',
+				onboarding: 'yes'
+			})
+		).toEqual({
+			groups: ['trial_expired', 'canceled'],
+			marketingOnly: true,
+			verifiedOnly: false,
+			onboarding: 'yes'
+		});
+		expect(
+			parseFilter({ groups: '', marketingOnly: '1', verifiedOnly: '1', onboarding: 'any' })?.groups
+		).toEqual([]);
+		const ok = { groups: 'paying', marketingOnly: '1', verifiedOnly: '1', onboarding: 'any' };
+		expect(parseFilter({ ...ok, groups: 'paying,vip' })).toBeNull();
+		expect(parseFilter({ ...ok, marketingOnly: 'true' })).toBeNull();
+		expect(parseFilter({ ...ok, verifiedOnly: '' })).toBeNull();
+		expect(parseFilter({ ...ok, onboarding: 'maybe' })).toBeNull();
+	});
+
+	it('findet Empfänger, die nicht mehr zu Einwilligung oder Bestätigung passen', () => {
+		const list = [
+			{ id: 'a', marketing: true, verified: true },
+			{ id: 'b', marketing: false, verified: true },
+			{ id: 'c', marketing: false, verified: false },
+			{ id: 'd', marketing: false, verified: false }
+		];
+		expect(
+			conditionViolations(list, { marketingOnly: true, verifiedOnly: true }, new Set(['d']))
+		).toEqual({ marketing: 2, verified: 1, total: 2 });
+		expect(
+			conditionViolations(list, { marketingOnly: false, verifiedOnly: true }, new Set())
+		).toEqual({ marketing: 0, verified: 2, total: 2 });
+		expect(
+			conditionViolations(list, { marketingOnly: false, verifiedOnly: false }, new Set())
+		).toEqual({ marketing: 0, verified: 0, total: 0 });
 	});
 });

@@ -46,8 +46,10 @@ export async function listAudience() {
  * @property {string} email
  * @property {string} firstName
  * @property {string} lastName
- * @property {string} companyId
+ * @property {string | null} companyId
  * @property {string | null} companyName
+ * @property {boolean} marketing Marketing-Einwilligung, Stand jetzt
+ * @property {boolean} verified E-Mail bestätigt, Stand jetzt
  */
 
 /**
@@ -57,16 +59,64 @@ export async function listAudience() {
  * @param {string[]} ids
  * @returns {Promise<BroadcastRecipient[]>}
  */
-export function getRecipientsByIds(ids) {
-	if (ids.length === 0) return Promise.resolve([]);
-	return query(
-		`SELECT u.id, u.email, u."firstName", u."lastName", u."companyId", c."companyName"
+export async function getRecipientsByIds(ids) {
+	if (ids.length === 0) return [];
+	const rows = await query(
+		`SELECT u.id, u.email, u."firstName", u."lastName", u."companyId", c."companyName",
+			u."marketingConsentAt" IS NOT NULL AS marketing,
+			u."emailVerifiedAt" IS NOT NULL AS verified
 		FROM users u
 		LEFT JOIN companies c ON c.id = u."companyId"
 		WHERE u.id = ANY($1::text[])
 		ORDER BY u."createdAt"`,
 		[ids]
 	);
+	return rows.map((row) => ({
+		id: String(row.id),
+		email: String(row.email),
+		firstName: row.firstName ?? '',
+		lastName: row.lastName ?? '',
+		companyId: row.companyId ?? null,
+		companyName: row.companyName ?? null,
+		marketing: Boolean(row.marketing),
+		verified: Boolean(row.verified)
+	}));
+}
+
+/**
+ * Stand einer Rundmail vor dem Versand (Lese-Pool, also vor dem Code):
+ * welche Inhalte schon unter dieser ID verschickt wurden und welche Zeilen
+ * es für die Keys schon gibt. Verbindlich prüft das `sendBroadcast` noch
+ * einmal in der Schreib-Transaktion.
+ *
+ * @param {string} broadcastId
+ * @param {string[]} keys
+ * @returns {Promise<{ hashes: (string | null)[], rows: import('#lib/server/broadcast.js').ExistingRow[] }>}
+ */
+export async function getBroadcastProgress(broadcastId, keys) {
+	const [hashes, rows] = await Promise.all([
+		query(
+			`SELECT DISTINCT l.metadata->>'contentHash' AS hash
+			FROM email_logs l
+			WHERE l.type = 'broadcast' AND l.metadata->>'broadcastId' = $1`,
+			[broadcastId]
+		),
+		keys.length === 0
+			? Promise.resolve([])
+			: query(
+					`SELECT "dedupeKey", status::text AS status, attempts
+					FROM email_logs WHERE "dedupeKey" = ANY($1::text[])`,
+					[keys]
+				)
+	]);
+	return {
+		hashes: hashes.map((row) => row.hash ?? null),
+		rows: rows.map((row) => ({
+			dedupeKey: String(row.dedupeKey),
+			status: String(row.status),
+			attempts: Number(row.attempts)
+		}))
+	};
 }
 
 /**
@@ -82,7 +132,8 @@ export function getRecipientsByIds(ids) {
  * @property {number} sent
  * @property {number} failed
  * @property {number} skipped
- * @property {number} pending
+ * @property {number} pending `PENDING`, auch die unklaren
+ * @property {number} unclear `PENDING` mit Meldung: unklar, ob Lettermint sie angenommen hat
  */
 
 /**
@@ -106,7 +157,8 @@ export function listBroadcasts(limit = 50) {
 			count(*) FILTER (WHERE l.status = 'SENT') AS sent,
 			count(*) FILTER (WHERE l.status = 'FAILED') AS failed,
 			count(*) FILTER (WHERE l.status = 'SKIPPED') AS skipped,
-			count(*) FILTER (WHERE l.status = 'PENDING') AS pending
+			count(*) FILTER (WHERE l.status = 'PENDING') AS pending,
+			count(*) FILTER (WHERE l.status = 'PENDING' AND l.error IS NOT NULL) AS unclear
 		FROM email_logs l
 		WHERE l.type = 'broadcast' AND l.metadata ? 'broadcastId'
 		GROUP BY 1
