@@ -15,6 +15,7 @@ import { formatNumber } from '#lib/format.js';
  * @property {number} retryable
  * @property {number} unknown
  * @property {number} retried
+ * @property {number} [notIncluded]
  * @property {number} alreadySent
  * @property {number} inProgress
  * @property {number} exhausted
@@ -53,6 +54,11 @@ export function describeResult(result, maxAttempts) {
 	}
 	if (result.unrecorded > 0) parts.push(`${count(result.unrecorded)} ohne gespeicherten Status`);
 	if (result.alreadySent > 0) parts.push(`${count(result.alreadySent)} hatten die Mail schon`);
+	if (result.notIncluded) {
+		parts.push(
+			`${count(result.notIncluded)} neu ausgewählte nicht dabei (dafür braucht es eine neue Rundmail)`
+		);
+	}
 	if (result.inProgress > 0) {
 		parts.push(`${count(result.inProgress)} noch offen oder unklar, nicht erneut gesendet`);
 	}
@@ -72,4 +78,34 @@ export function describeResult(result, maxAttempts) {
 		summary: `${parts.join(', ')}.`,
 		canRetry
 	};
+}
+
+/**
+ * @typedef {'draft' | 'retry' | 'done'} Phase
+ */
+
+/**
+ * Phase des Entwurfs nach einem Versand. `done` (nur noch „Neue Rundmail“)
+ * erst, wenn nichts mehr offen ist: nichts erneut sendbar, nichts `PENDING`
+ * (läuft noch oder unklar), kein ungespeicherter Status. Sonst `retry`,
+ * damit die `broadcastId` erhalten bleibt.
+ *
+ * @param {{ retryable?: number, inProgress?: number, unknown?: number, unrecorded?: number, [key: string]: unknown }} counts
+ * @returns {Phase}
+ */
+export function phaseAfter({ retryable = 0, inProgress = 0, unknown = 0, unrecorded = 0 }) {
+	return retryable + inProgress + unknown + unrecorded > 0 ? 'retry' : 'done';
+}
+
+/**
+ * Ist bei einer Fehlerantwort (`result.type === 'error'`) offen, ob der
+ * Versand lief? Bei Serverfehlern, Gateway-Zeitlimits und Netzwerkfehlern
+ * (kein Status) ja. Bei 4xx (2FA weg, CSRF, Anfrage zu groß) hat der Server
+ * die Aktion gar nicht oder nicht bis zum Versand ausgeführt.
+ *
+ * @param {number | undefined} status
+ * @returns {boolean}
+ */
+export function isUncertainError(status) {
+	return status === undefined || status === 0 || status >= 500;
 }

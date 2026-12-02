@@ -5,7 +5,7 @@
 
 import { query } from '#lib/server/db.js';
 import { audienceGroup } from '#lib/broadcast/audience.js';
-import { statusSql } from './shared.js';
+import { BROADCAST_UNCLEAR_SQL as UNCLEAR_SQL, statusSql } from './shared.js';
 
 /**
  * Alle Nutzer mit dem, was der Filter auf der Seite braucht. Die Gruppe
@@ -120,6 +120,34 @@ export async function getBroadcastProgress(broadcastId, keys) {
 }
 
 /**
+ * Andere Rundmails mit genau diesem Inhalt aus den letzten 24 Stunden (gegen
+ * doppelten Versand nach verlorener Antwort und neu geladener Seite).
+ *
+ * @param {string} contentHash
+ * @param {string} broadcastId die aktuelle, zählt nicht
+ * @returns {Promise<import('#lib/server/broadcast.js').SameContentRow[]>}
+ */
+export async function findRecentSameContent(contentHash, broadcastId) {
+	const rows = await query(
+		`SELECT l.metadata->>'broadcastId' AS "broadcastId", min(l."createdAt") AS "createdAt",
+			count(*) AS total
+		FROM email_logs l
+		WHERE l.type = 'broadcast'
+			AND l.metadata->>'contentHash' = $1
+			AND l.metadata->>'broadcastId' <> $2
+			AND l."createdAt" > now() AT TIME ZONE 'UTC' - interval '24 hours'
+		GROUP BY 1
+		ORDER BY 2 DESC`,
+		[contentHash, broadcastId]
+	);
+	return rows.map((row) => ({
+		broadcastId: String(row.broadcastId),
+		createdAt: new Date(row.createdAt),
+		total: Number(row.total)
+	}));
+}
+
+/**
  * @typedef {Object} BroadcastHistoryRow
  * @property {string} broadcastId
  * @property {string | null} subject
@@ -133,7 +161,9 @@ export async function getBroadcastProgress(broadcastId, keys) {
  * @property {number} failed
  * @property {number} skipped
  * @property {number} pending `PENDING`, auch die unklaren
- * @property {number} unclear `PENDING` mit Meldung: unklar, ob Lettermint sie angenommen hat
+ * @property {number} unclear `PENDING` mit Unklar-Meldung: unklar, ob Lettermint sie angenommen hat
+ * @property {number} withoutMarketing Empfänger ohne Marketing-Einwilligung beim Versand
+ * @property {number} withoutVerified Empfänger ohne bestätigte E-Mail beim Versand
  */
 
 /**
@@ -158,7 +188,9 @@ export function listBroadcasts(limit = 50) {
 			count(*) FILTER (WHERE l.status = 'FAILED') AS failed,
 			count(*) FILTER (WHERE l.status = 'SKIPPED') AS skipped,
 			count(*) FILTER (WHERE l.status = 'PENDING') AS pending,
-			count(*) FILTER (WHERE l.status = 'PENDING' AND l.error IS NOT NULL) AS unclear
+			count(*) FILTER (WHERE ${UNCLEAR_SQL}) AS unclear,
+			coalesce(max((l.metadata->>'withoutMarketing')::int), 0) AS "withoutMarketing",
+			coalesce(max((l.metadata->>'withoutVerified')::int), 0) AS "withoutVerified"
 		FROM email_logs l
 		WHERE l.type = 'broadcast' AND l.metadata ? 'broadcastId'
 		GROUP BY 1

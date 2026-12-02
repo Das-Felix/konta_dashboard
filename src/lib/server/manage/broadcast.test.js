@@ -116,6 +116,7 @@ const {
 	broadcastDedupeKey,
 	buildMessage,
 	createRateLimiter,
+	describeDuplicate,
 	isBroadcastId,
 	parseUserIds,
 	planBroadcast
@@ -305,23 +306,53 @@ describe('rundmail: versand', () => {
 		expect(row(1)).toMatchObject({ status: 'SENT', attempts: 2, error: null });
 	});
 
-	it('nimmt beim erneuten Versuch neue Empfänger dazu, aber keine offenen', async () => {
+	it('nimmt beim erneuten Versuch keine neuen Empfänger und keine offenen dazu', async () => {
 		await run({ recipients: recipients(3) });
+		row(1).status = 'FAILED';
 		row(2).status = 'PENDING';
 		row(2).error = 'Unklar, ob angenommen: Lettermint 500';
+		const before = statements.length;
 		const sendBatch = vi.fn(accept);
 		const result = await run({ sendBatch, recipients: recipients(5) });
 		expect(sendBatch.mock.calls.flat(2).map((message) => message.to[0])).toEqual([
-			'user3@example.at',
-			'user4@example.at'
+			'user1@example.at'
 		]);
-		expect(result).toMatchObject({ sent: 2, alreadySent: 2, inProgress: 1 });
+		expect(result).toMatchObject({
+			sent: 1,
+			alreadySent: 1,
+			inProgress: 1,
+			notIncluded: 2,
+			retried: 1
+		});
+		expect(
+			statements.slice(before).some((statement) => statement.text.includes('INSERT INTO'))
+		).toBe(false);
+		expect(db.rows.size).toBe(3);
 		expect(row(2).status).toBe('PENDING');
+	});
+
+	it('zählt Fehler des Kontos (Token, Drosselung) nicht als Versuch', async () => {
+		const reject = vi.fn(async () => {
+			throw lmError(401, 'Unauthenticated.');
+		});
+		for (let round = 0; round < 4; round += 1) {
+			const result = await run({ recipients: recipients(1), sendBatch: reject });
+			expect(result).toMatchObject({ failed: 1, retryable: 1 });
+		}
+		expect(reject).toHaveBeenCalledTimes(4);
+		expect(row(0)).toMatchObject({ status: 'FAILED', attempts: 0 });
+		const later = await run({ recipients: recipients(1), sendBatch: vi.fn(accept) });
+		expect(later).toMatchObject({ sent: 1 });
 	});
 
 	it('versucht eine Zeile höchstens dreimal', async () => {
 		const reject = vi.fn(async () => {
-			throw lmError(401, 'Unauthenticated.');
+			throw lmError(422, 'Invalid recipient', {
+				code: 'VALIDATION_ERROR',
+				accepted: [],
+				acceptedListed: true,
+				fields: { '0.to': ['invalid'] }
+			});
 		});
 		await run({ recipients: recipients(1), sendBatch: reject });
 		await run({ recipients: recipients(1), sendBatch: reject });
@@ -391,10 +422,11 @@ describe('rundmail: versand', () => {
 		const result = await run({ chunkSize: 5, sendBatch });
 		expect(sendBatch).toHaveBeenCalledTimes(1);
 		expect(result).toMatchObject({ sent: 0, failed: 5, retryable: 5 });
+		// Eingereicht und abgelehnt: zählt als Versuch.
 		expect(row(0)).toMatchObject({
 			status: 'FAILED',
-			attempts: 0,
-			error: 'Nicht versucht: Lettermint 422: Something odd'
+			attempts: 1,
+			error: 'Batch abgelehnt: Lettermint 422: Something odd'
 		});
 	});
 
@@ -477,6 +509,59 @@ describe('rundmail: versand', () => {
 		expect(row(0).status).toBe('PENDING');
 	});
 
+	it('bricht nach einem 409 auf einen Serverfehler ab, folgende Batches gehen nicht raus', async () => {
+		let call = 0;
+		/** @type {string[][]} */
+		const calls = [];
+		const result = await run({
+			chunkSize: 2,
+			recipients: recipients(4),
+			retryDelays: [1],
+			sleep: async () => {},
+			sendBatch: async (messages) => {
+				call += 1;
+				calls.push(messages.map((message) => message.to[0]));
+				if (call === 1) throw lmError(503, 'Unavailable', { code: 'SERVICE_UNAVAILABLE' });
+				if (call === 2) {
+					throw lmError(409, 'Idempotency conflict', {
+						code: 'IDEMPOTENCY_CONFLICT',
+						conflicts: [{ index: 0, key: null, outcomeUnknown: false }]
+					});
+				}
+				return accept(messages);
+			}
+		});
+		expect(calls).toEqual([
+			['user0@example.at', 'user1@example.at'],
+			['user0@example.at', 'user1@example.at'],
+			['user1@example.at']
+		]);
+		expect(result).toMatchObject({ sent: 1, unknown: 1, failed: 2, retryable: 2 });
+		expect(row(2)).toMatchObject({ status: 'FAILED', attempts: 0 });
+		expect(row(2).error).toMatch(/^Nicht versucht: /);
+	});
+
+	it('bricht ab, wenn Lettermint selbst einen offenen Ausgang meldet', async () => {
+		let call = 0;
+		const result = await run({
+			chunkSize: 2,
+			recipients: recipients(4),
+			sendBatch: async (messages) => {
+				call += 1;
+				if (call === 1) {
+					throw lmError(409, 'Idempotency conflict', {
+						code: 'IDEMPOTENCY_CONFLICT',
+						conflicts: [{ index: 1, key: null, outcomeUnknown: true }]
+					});
+				}
+				return accept(messages);
+			}
+		});
+		expect(call).toBe(2);
+		expect(result).toMatchObject({ sent: 1, unknown: 1, failed: 2 });
+		expect(row(3).error).toMatch(/^Nicht versucht: /);
+	});
+
 	it('409 ohne Angaben: alle unklar, Rest nicht versucht', async () => {
 		const sendBatch = vi.fn(async () => {
 			throw lmError(409, 'Another request with the same idempotency key is being processed.');
@@ -492,8 +577,12 @@ describe('rundmail: versand', () => {
 		});
 		const result = await run({ sendBatch });
 		expect(sendBatch).toHaveBeenCalledTimes(1);
-		expect(result).toMatchObject({ sent: 0, failed: 5 });
-		expect(row(0)).toMatchObject({ status: 'FAILED', attempts: 1 });
+		expect(result).toMatchObject({ sent: 0, failed: 5, retryable: 5 });
+		expect(row(0)).toMatchObject({
+			status: 'FAILED',
+			attempts: 0,
+			error: 'Lettermint 401: Unauthenticated.'
+		});
 		expect(row(4)).toMatchObject({
 			status: 'FAILED',
 			attempts: 0,
@@ -609,15 +698,53 @@ describe('rundmail: plan und inhalt', () => {
 				{ dedupeKey: 'd', status: 'FAILED', attempts: 3 },
 				{ dedupeKey: 'e', status: 'PENDING', attempts: 1 },
 				{ dedupeKey: 'f', status: 'FAILED', attempts: 0 }
-			]
+			],
+			{ retry: false }
 		);
 		expect(plan).toEqual({
 			insert: ['a'],
+			notIncluded: 0,
 			claim: ['c', 'f'],
 			alreadySent: 1,
 			inProgress: 1,
 			exhausted: 1
 		});
+	});
+
+	it('nimmt bei einem erneuten Versuch keine neuen Empfänger dazu', () => {
+		const plan = planBroadcast(
+			['a', 'b', 'c'],
+			[
+				{ dedupeKey: 'b', status: 'SENT', attempts: 1 },
+				{ dedupeKey: 'c', status: 'FAILED', attempts: 1 }
+			],
+			{ retry: true }
+		);
+		expect(plan).toEqual({
+			insert: [],
+			notIncluded: 1,
+			claim: ['c'],
+			alreadySent: 1,
+			inProgress: 0,
+			exhausted: 0
+		});
+	});
+
+	it('beschreibt denselben Inhalt unter anderer ID', () => {
+		expect(describeDuplicate([])).toBeNull();
+		const one = describeDuplicate([
+			{ broadcastId: 'a', createdAt: new Date('2026-12-01T09:05:00Z'), total: 1200 }
+		]);
+		expect(one).toMatchObject({ recipients: 1200, broadcasts: 1, at: '2026-12-01T09:05:00.000Z' });
+		expect(one?.message).toMatch(
+			/^Eine Rundmail mit genau diesem Inhalt ging am .+ an 1\.200 Empfänger raus\./
+		);
+		const two = describeDuplicate([
+			{ broadcastId: 'a', createdAt: new Date('2026-12-01T09:05:00Z'), total: 3 },
+			{ broadcastId: 'b', createdAt: new Date('2026-12-01T11:00:00Z'), total: 2 }
+		]);
+		expect(two).toMatchObject({ recipients: 5, broadcasts: 2, at: '2026-12-01T11:00:00.000Z' });
+		expect(two?.message).toContain('2-mal, zuletzt am');
 	});
 
 	it('Fingerabdruck hängt an Format, Betreff und Inhalt', () => {

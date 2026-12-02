@@ -21,7 +21,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { COMPED_SOURCE } from '#lib/server/queries/shared.js';
+import { BROADCAST_UNCLEAR_PREFIX, COMPED_SOURCE } from '#lib/server/queries/shared.js';
 import { prepareBroadcast, renderPrepared } from '#lib/broadcast/render.js';
 import {
 	BROADCAST_CHUNK_SIZE,
@@ -352,6 +352,7 @@ export function revokePlan({ companyId, expected, actor }) {
  * @property {number} retryable davon mit Versuchen übrig (erneut sendbar)
  * @property {number} unknown unklar, ob Lettermint sie angenommen hat (bleiben `PENDING`)
  * @property {number} retried davon waren erneute Versuche früher fehlgeschlagener Zeilen
+ * @property {number} notIncluded beim erneuten Versuch neu in der Auswahl, gehören nicht zur Rundmail, übersprungen
  * @property {number} alreadySent schon früher verschickt, übersprungen
  * @property {number} inProgress läuft noch oder unklar, übersprungen
  * @property {number} exhausted fehlgeschlagen ohne Versuche übrig, übersprungen
@@ -393,7 +394,7 @@ function clipError(value) {
  * @returns {string}
  */
 function unknownMessage(message) {
-	return clipError(`Unklar, ob angenommen: ${message}`);
+	return clipError(`${BROADCAST_UNCLEAR_PREFIX} ${message}`);
 }
 
 /**
@@ -477,14 +478,18 @@ function rejectedIndices(error, count, accepted) {
  * - Lehnt Lettermint eine einzelne Mail ab (422), ist nur sie `FAILED`; der
  *   Rest geht mit denselben Keys gleich noch einmal raus. Höchstens
  *   `maxRejected` Ablehnungen pro Batch, danach „Nicht versucht“. Lässt sich
- *   die abgelehnte Mail nicht bestimmen, ist der Rest „Nicht versucht“.
+ *   die abgelehnte Mail nicht bestimmen, ist der Rest „Batch abgelehnt“ (zählt
+ *   als Versuch).
  * - Offener Ausgang (Zeitüberschreitung, 5xx, unlesbare 202): derselbe
  *   Batch mit denselben Keys wird begrenzt wiederholt (Lettermint liefert für
  *   schon angenommene Mails das ursprüngliche Ergebnis). Bleibt er offen,
  *   sind die Mails `UNKNOWN` und `abort` ist gesetzt.
  * - 409 (Key schon benutzt, etwa nach einem 5xx): nichts wurde verschickt.
- *   Die genannten Mails sind `UNKNOWN`, der Rest geht noch einmal raus.
- * - Schwere Fehler (Token, Rechte, Drosselung): alle `FAILED`, `abort` gesetzt.
+ *   Die genannten Mails sind `UNKNOWN`, der Rest des Batches geht noch einmal
+ *   raus. Folgt der 409 auf einen offenen Ausgang oder meldet Lettermint
+ *   `outcome_unknown`, ist danach `abort` gesetzt (Störung).
+ * - Schwere Fehler (Token, Rechte, Drosselung): alle `FAILED` ohne Versuch,
+ *   `abort` gesetzt.
  *
  * @param {ChunkItem[]} items
  * @param {(messages: import('#lib/server/lettermint.js').LettermintMessage[]) => Promise<import('#lib/server/lettermint.js').SendResult[]>} sendBatch
@@ -522,6 +527,13 @@ export async function sendChunk(
 	let rejectedCount = 0;
 	/** @type {string | null} */
 	let abort = null;
+	/**
+	 * Nach diesem Batch keine weiteren mehr: Lettermint hat einen offenen
+	 * Ausgang gemeldet (Störung). Der Rest dieses Batches geht noch raus.
+	 *
+	 * @type {string | null}
+	 */
+	let abortAfter = null;
 	/** @type {string | null} */
 	let firstError = null;
 
@@ -549,6 +561,15 @@ export async function sendChunk(
 
 			if (lettermint?.status === 409) {
 				const conflicts = conflictIndices(lettermint, pending);
+				// Folgt der Konflikt auf einen offenen Ausgang (5xx, Zeitüberschreitung)
+				// oder meldet Lettermint selbst einen offenen Ausgang, ist das eine
+				// Störung: weitere Batches würden genauso enden und alles bliebe unklar.
+				if (
+					retries > 0 ||
+					(lettermint.conflicts ?? []).some((conflict) => conflict.outcomeUnknown)
+				) {
+					abortAfter ??= message;
+				}
 				if (!conflicts) {
 					for (const item of rest) record(item, 'UNKNOWN', { error: unknownMessage(message) });
 					abort = message;
@@ -576,15 +597,20 @@ export async function sendChunk(
 			}
 
 			if (!lettermint || isFatalSendError(error)) {
-				for (const item of rest) record(item, 'FAILED', { error: message });
+				// Token, Rechte, Drosselung oder eigener Fehler: Lettermint hat nichts
+				// angenommen, das zählt nicht als Versuch (sonst wären die Empfänger
+				// nach drei Läufen mit falschem Token ausgeschöpft).
+				for (const item of rest) record(item, 'FAILED', { error: message, attempted: 0 });
 				abort = message;
 				break;
 			}
 
 			const rejected = rejectedIndices(lettermint, pending.length, accepted);
 			if (!rejected) {
+				// Eingereicht und abgelehnt (422 ohne Index, 413): zählt als Versuch,
+				// damit sich das nicht endlos wiederholt.
 				for (const item of rest) {
-					record(item, 'FAILED', { error: notAttemptedMessage(message), attempted: 0 });
+					record(item, 'FAILED', { error: clipError(`Batch abgelehnt: ${message}`) });
 				}
 				break;
 			}
@@ -615,7 +641,7 @@ export async function sendChunk(
 					attempted: 0
 				}
 		),
-		abort,
+		abort: abort ?? abortAfter,
 		error: firstError
 	};
 }
@@ -714,7 +740,9 @@ function claimRows({ broadcastId, contentHash, recipients, metadata, maxAttempts
 				status: String(row.status),
 				attempts: Number(row.attempts)
 			})),
-			maxAttempts
+			// Hat die Rundmail schon Zeilen, ist das ein erneuter Versuch: keine
+			// neuen Empfänger, nur fehlgeschlagene noch einmal.
+			{ retry: hashes.rows.length > 0, maxAttempts }
 		);
 
 		/** @type {BroadcastItem[]} */
@@ -788,10 +816,11 @@ function claimRows({ broadcastId, contentHash, recipients, metadata, maxAttempts
 /**
  * Verschickt eine Rundmail oder versucht ihre fehlgeschlagenen Mails erneut.
  *
- * 1. Eine Transaktion legt pro neuem Empfänger eine Zeile `PENDING` an
- *    (`dedupeKey` `broadcast:<broadcastId>:<userId>`, eindeutig) und
- *    beansprucht Zeilen dieser Rundmail, die `FAILED` sind und noch
- *    Versuche übrig haben (`attempts < maxAttempts`). Zeilen `SENT` oder
+ * 1. Beim ersten Versand legt eine Transaktion pro Empfänger eine Zeile
+ *    `PENDING` an (`dedupeKey` `broadcast:<broadcastId>:<userId>`,
+ *    eindeutig). Hat die Rundmail schon Zeilen (erneuter Versuch), entstehen
+ *    keine neuen: die Transaktion beansprucht nur Zeilen dieser Rundmail, die
+ *    `FAILED` sind und noch Versuche übrig haben (`attempts < maxAttempts`). Zeilen `SENT` oder
  *    `PENDING` werden übersprungen: wer die Mail hat oder bei wem es unklar
  *    ist, bekommt sie nicht noch einmal. Hat die Rundmail schon Zeilen mit
  *    anderem Inhalt (`metadata.contentHash`), wird nichts geschrieben.
@@ -839,6 +868,10 @@ export async function sendBroadcast({
 		mode: content.mode,
 		audience: audience.slice(0, 500),
 		recipients: recipients.length,
+		// Fakten aus der Datenbank beim Versand, unabhängig davon, was die Seite
+		// über Filter und einzeln hinzugefügte Konten behauptet.
+		withoutMarketing: recipients.filter((recipient) => !recipient.marketing).length,
+		withoutVerified: recipients.filter((recipient) => !recipient.verified).length,
 		adminUserId: actor.id,
 		adminEmail: actor.email,
 		source: 'konta-admin'
@@ -860,6 +893,7 @@ export async function sendBroadcast({
 		retryable: 0,
 		unknown: 0,
 		retried: 0,
+		notIncluded: plan.notIncluded,
 		alreadySent: plan.alreadySent,
 		inProgress: plan.inProgress,
 		exhausted: plan.exhausted,

@@ -13,6 +13,7 @@ import {
 } from '$app/env/private';
 import { getManageAccess } from '#lib/server/manage/access.js';
 import { createLettermintClient } from '#lib/server/lettermint.js';
+import { formatDateTime, formatNumber } from '#lib/format.js';
 
 /** Höchstzahl Empfänger pro Rundmail. */
 export const MAX_RECIPIENTS = 5000;
@@ -140,6 +141,9 @@ export function broadcastContentHash(content) {
  *
  * @typedef {Object} BroadcastPlan
  * @property {string[]} insert Empfänger ohne Zeile: neu anlegen und senden
+ *   (nur beim ersten Versand einer Rundmail)
+ * @property {number} notIncluded Empfänger ohne Zeile bei einem erneuten
+ *   Versuch: gehören nicht zu dieser Rundmail, bekommen nichts
  * @property {string[]} claim Zeilen `FAILED` mit Versuchen übrig: erneut senden
  * @property {number} alreadySent schon `SENT` (oder `SKIPPED`): nichts tun
  * @property {number} inProgress noch `PENDING` (läuft gerade oder unklar): nichts tun
@@ -150,24 +154,73 @@ export function broadcastContentHash(content) {
  * Was ein Versand mit diesen Keys tun würde. Dieselbe Rechnung prüft die
  * Seite vor dem Code (Lese-Pool) und `sendBroadcast` in der Transaktion.
  *
+ * Hat die Rundmail schon Zeilen (`retry`), ist es ein erneuter Versuch: dann
+ * entstehen keine neuen Zeilen, es gehen nur fehlgeschlagene noch einmal
+ * raus. Neue Empfänger brauchen eine neue Rundmail.
+ *
  * @param {string[]} keys `dedupeKey` pro Empfänger
  * @param {ExistingRow[]} existing schon vorhandene Zeilen dieser Keys
- * @param {number} [maxAttempts]
+ * @param {{ retry: boolean, maxAttempts?: number }} options
  * @returns {BroadcastPlan}
  */
-export function planBroadcast(keys, existing, maxAttempts = MAX_BROADCAST_ATTEMPTS) {
+export function planBroadcast(keys, existing, { retry, maxAttempts = MAX_BROADCAST_ATTEMPTS }) {
 	const rows = new Map(existing.map((row) => [row.dedupeKey, row]));
 	/** @type {BroadcastPlan} */
-	const plan = { insert: [], claim: [], alreadySent: 0, inProgress: 0, exhausted: 0 };
+	const plan = {
+		insert: [],
+		notIncluded: 0,
+		claim: [],
+		alreadySent: 0,
+		inProgress: 0,
+		exhausted: 0
+	};
 	for (const key of keys) {
 		const row = rows.get(key);
-		if (!row) plan.insert.push(key);
+		if (!row && retry) plan.notIncluded += 1;
+		else if (!row) plan.insert.push(key);
 		else if (row.status === 'FAILED' && row.attempts < maxAttempts) plan.claim.push(key);
 		else if (row.status === 'FAILED') plan.exhausted += 1;
 		else if (row.status === 'PENDING') plan.inProgress += 1;
 		else plan.alreadySent += 1;
 	}
 	return plan;
+}
+
+/**
+ * @typedef {Object} SameContentRow
+ * @property {string} broadcastId
+ * @property {Date} createdAt
+ * @property {number} total
+ *
+ * @typedef {Object} DuplicateNotice
+ * @property {string} message
+ * @property {string} at ISO-Zeitpunkt der jüngsten Rundmail mit diesem Inhalt
+ * @property {number} recipients Zeilen dieser Rundmails zusammen
+ * @property {number} broadcasts
+ */
+
+/**
+ * Warnung, wenn derselbe Inhalt in den letzten 24 Stunden schon unter einer
+ * anderen `broadcastId` rausging. `null`, wenn nicht.
+ *
+ * @param {SameContentRow[]} rows neueste zuerst
+ * @returns {DuplicateNotice | null}
+ */
+export function describeDuplicate(rows) {
+	if (rows.length === 0) return null;
+	const latest = rows.reduce((a, b) => (b.createdAt > a.createdAt ? b : a));
+	const recipients = rows.reduce((sum, row) => sum + row.total, 0);
+	const when = formatDateTime(latest.createdAt);
+	const what =
+		rows.length === 1
+			? `am ${when} an ${formatNumber(recipients)} Empfänger`
+			: `${rows.length}-mal, zuletzt am ${when}, an zusammen ${formatNumber(recipients)} Empfänger`;
+	return {
+		message: `Eine Rundmail mit genau diesem Inhalt ging ${what} raus. Es wurde nichts verschickt. Willst du sie wirklich noch einmal senden, bestätige das unten.`,
+		at: latest.createdAt.toISOString(),
+		recipients,
+		broadcasts: rows.length
+	};
 }
 
 /**

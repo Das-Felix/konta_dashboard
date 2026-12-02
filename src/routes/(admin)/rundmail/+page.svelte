@@ -35,7 +35,7 @@
 		renderPrepared,
 		validateContent
 	} from '#lib/broadcast/render.js';
-	import { describeResult } from '#lib/broadcast/result.js';
+	import { describeResult, isUncertainError, phaseAfter } from '#lib/broadcast/result.js';
 
 	/** @type {import('./$types').PageProps} */
 	let { data, form } = $props();
@@ -56,12 +56,6 @@
 	/** @type {import('#lib/broadcast/audience.js').AudienceFilter} */
 	const filter = $derived({ groups, marketingOnly, verifiedOnly, onboarding });
 	const selection = $derived(selectRecipients(users, filter, removed, added));
-	const recipientIds = $derived(selection.recipients.map((user) => user.id));
-	// Einzeln hinzugefügt = in der Auswahl, aber nicht im Filter. Für diese
-	// prüft der Server Einwilligung und Bestätigung nicht nach.
-	const addedIds = $derived(
-		selection.recipients.filter((user) => !matchesFilter(user, filter)).map((user) => user.id)
-	);
 	const tooMany = $derived(rundmail ? selection.recipients.length > rundmail.maxRecipients : false);
 
 	/** Treffer pro Gruppe mit den übrigen Filtern (Einwilligung, E-Mail, Onboarding). */
@@ -169,16 +163,55 @@
 	const initialBroadcastId = () => data.rundmail?.broadcastId ?? '';
 	let broadcastId = $state(initialBroadcastId());
 	/**
-	 * `draft`: noch nicht abgeschickt. `retry`: abgeschickt, es gibt
-	 * Fehlgeschlagene (oder der Ausgang ist offen). `done`: nichts mehr zu tun.
+	 * `draft`: noch nicht abgeschickt. `retry`: abgeschickt, es ist noch etwas
+	 * offen (fehlgeschlagen, läuft noch oder Ausgang unklar). `done`: nichts
+	 * mehr zu tun. Ab `retry` sind Empfänger und Inhalt gesperrt.
 	 *
-	 * @type {'draft' | 'retry' | 'done'}
+	 * @type {import('#lib/broadcast/result.js').Phase}
 	 */
 	let phase = $state('draft');
+	const locked = $derived(phase !== 'draft');
 	/** Inhalt, mit dem diese Rundmail verschickt wurde. */
 	let sentContent = $state(
 		/** @type {import('#lib/broadcast/render.js').BroadcastContent | null} */ (null)
 	);
+	/** Empfänger, an die diese Rundmail ging. Ein erneuter Versuch bleibt bei ihnen. */
+	let sentIds = $state(/** @type {Set<string> | null} */ (null));
+	// Im erneuten Versuch: nur die ursprünglichen Empfänger, die es noch gibt
+	// und die noch zum (gesperrten) Filter passen. Neu passende Konten nach dem
+	// Neuladen kommen nicht dazu.
+	const postedRecipients = $derived(
+		phase !== 'draft' && sentIds
+			? selection.recipients.filter((user) => sentIds?.has(user.id))
+			: selection.recipients
+	);
+	const postedIds = $derived(postedRecipients.map((user) => user.id));
+	// Einzeln hinzugefügt = in der Auswahl, aber nicht im Filter. Für diese
+	// prüft der Server Einwilligung und Bestätigung nicht nach.
+	const postedAddedIds = $derived(
+		postedRecipients.filter((user) => !matchesFilter(user, filter)).map((user) => user.id)
+	);
+	const withoutConsent = $derived(postedRecipients.filter((user) => !user.marketing).length);
+	const historyRow = $derived(
+		rundmail?.history.find((row) => row.broadcastId === broadcastId) ?? null
+	);
+	/**
+	 * Warnung „gleicher Inhalt kürzlich schon verschickt“ für genau diesen
+	 * Inhalt. Ändert sich der Inhalt, gilt die Bestätigung nicht mehr.
+	 *
+	 */
+	let duplicate = $state(/** @type {{ message: string, key: string } | null} */ (null));
+	let confirmDuplicate = $state(false);
+	const contentKey = $derived(
+		validation.ok
+			? JSON.stringify([
+					validation.content.mode,
+					validation.content.subject,
+					validation.content.body
+				])
+			: ''
+	);
+	const duplicateActive = $derived(duplicate !== null && duplicate.key === contentKey);
 	/** @type {{ tone: 'info' | 'error', title: string | null, summary: string, detail: string | null } | null} */
 	let sendNotice = $state(null);
 	const contentChanged = $derived(
@@ -201,15 +234,38 @@
 	}
 
 	function startNew() {
+		if (
+			phase === 'retry' &&
+			!window.confirm(
+				'Diese Rundmail ist noch nicht abgeschlossen. Wenn du eine neue startest, kannst du ihre fehlgeschlagenen Mails hier nicht mehr erneut senden. Trotzdem neu anfangen?'
+			)
+		) {
+			return;
+		}
 		broadcastId = freshBroadcastId();
 		phase = 'draft';
 		sentContent = null;
+		sentIds = null;
+		duplicate = null;
+		confirmDuplicate = false;
 		sendNotice = null;
 		subject = '';
 		body = '';
 		mode = 'text';
 		code = '';
 		resetChanges();
+	}
+
+	/**
+	 * Enter in einem Eingabefeld (Suche, Betreff, Code) schickt das Formular
+	 * nie ab, weder Testmail noch Versand. Abgeschickt wird nur per Klick.
+	 *
+	 * @param {KeyboardEvent} event
+	 */
+	function blockImplicitSubmit(event) {
+		if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
+			event.preventDefault();
+		}
 	}
 
 	const UNCERTAIN =
@@ -220,12 +276,19 @@
 		const kind = action.search.includes('/send') ? 'send' : 'test';
 		const submitted = validation.ok ? validation.content : null;
 		const submittedId = broadcastId;
+		const submittedIds = new Set(postedIds);
+		const submittedKey = contentKey;
 		if (kind === 'send') {
-			const count = formatNumber(recipientIds.length);
+			const count = formatNumber(postedIds.length);
+			const consent =
+				withoutConsent > 0
+					? ` Davon ${formatNumber(withoutConsent)} ohne Marketing-Einwilligung.`
+					: '';
+			const failed = historyRow?.failed ?? 0;
 			const question =
 				phase === 'draft'
-					? `Rundmail „${subject.trim()}“ jetzt an ${count} Empfänger senden?`
-					: `Fehlgeschlagene Mails der Rundmail „${subject.trim()}“ erneut senden? Wer sie schon bekommen hat, bekommt sie nicht noch einmal.`;
+					? `Rundmail „${subject.trim()}“ jetzt an ${count} Empfänger senden?${consent}`
+					: `${failed > 0 ? `Bis zu ${formatNumber(failed)}` : 'Die'} fehlgeschlagenen Mails der Rundmail „${subject.trim()}“ erneut senden? Neue Empfänger kommen nicht dazu, und wer die Mail schon hat, bekommt sie nicht noch einmal.`;
 			if (!window.confirm(question)) {
 				cancel();
 				return;
@@ -240,12 +303,25 @@
 					return;
 				}
 				if (result.type === 'error') {
-					// Kein Wechsel auf die Fehlerseite: der Versand kann noch laufen
-					// (etwa nach einem Proxy-Zeitlimit). Formular und Entwurf bleiben.
+					// Nie auf die Fehlerseite: Formular und Entwurf bleiben.
+					const status = result.status ?? /** @type {any} */ (result.error)?.status;
+					if (!isUncertainError(status)) {
+						// 4xx (2FA weg, CSRF, Anfrage zu groß): der Versand lief nicht.
+						sendNotice = {
+							tone: 'error',
+							title: null,
+							summary: `Nicht verschickt: ${/** @type {any} */ (result.error)?.message ?? `Fehler ${status}`}. Lad die Seite neu, wenn das so bleibt.`,
+							detail: null
+						};
+						return;
+					}
+					// 5xx oder keine Antwort (etwa Proxy-Zeitlimit): der Versand kann
+					// noch laufen.
 					sendNotice = { tone: 'error', title: 'Ausgang offen', summary: UNCERTAIN, detail: null };
 					if (submittedId === broadcastId) {
 						phase = 'retry';
 						sentContent ??= submitted;
+						sentIds ??= submittedIds;
 					}
 					await refreshAll().catch(() => {});
 					return;
@@ -261,7 +337,10 @@
 							detail: outcome.result.error ?? null
 						};
 						sentContent = submitted;
-						phase = described.canRetry ? 'retry' : 'done';
+						sentIds ??= submittedIds;
+						phase = phaseAfter(outcome.result);
+						duplicate = null;
+						confirmDuplicate = false;
 					}
 					await update({ reset: false });
 					return;
@@ -274,13 +353,20 @@
 						summary: failure?.error ?? 'Das hat nicht geklappt.',
 						detail: null
 					};
-					// Für diese Rundmail ist nichts mehr offen: abgeschlossen.
+					// Nichts zu senden: abgeschlossen nur, wenn auch nichts mehr läuft.
 					if (failure?.nothingToSend && phase !== 'draft' && submittedId === broadcastId) {
-						phase = 'done';
+						phase = phaseAfter({ inProgress: Number(failure.inProgress ?? 0) });
+					}
+					if (failure?.duplicate) {
+						// Der Hinweis mit Bestätigung steht beim Senden.
+						sendNotice = null;
+						duplicate = { message: failure.duplicate.message, key: submittedKey };
+						confirmDuplicate = false;
 					}
 					if (failure?.maybeSent && submittedId === broadcastId) {
 						phase = 'retry';
 						sentContent ??= submitted;
+						sentIds ??= submittedIds;
 					}
 					// Bei Konflikten (Auswahl, Konten, Stand der Rundmail) die Daten
 					// neu laden, damit die Seite den aktuellen Stand zeigt. Die
@@ -332,21 +418,33 @@
 {:else if rundmail}
 	<!-- multipart: bis zu 5000 IDs und 100.000 Zeichen HTML wären urlencoded
 	     ein Vielfaches größer (siehe BODY_SIZE_LIMIT im README). -->
+	<!-- Nur Enter abfangen, die Felder bleiben normal bedienbar. -->
+	<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 	<form
 		method="POST"
 		action="?/send"
 		enctype="multipart/form-data"
 		use:enhance={onSubmit}
+		onkeydown={blockImplicitSubmit}
 		class="flex flex-col gap-4"
 	>
 		<input type="hidden" name="broadcastId" value={broadcastId} />
-		<input type="hidden" name="ids" value={recipientIds.join(',')} />
-		<input type="hidden" name="expectedCount" value={recipientIds.length} />
+		<input type="hidden" name="ids" value={postedIds.join(',')} />
+		<input type="hidden" name="expectedCount" value={postedIds.length} />
 		<input type="hidden" name="filterGroups" value={groups.join(',')} />
 		<input type="hidden" name="marketingOnly" value={marketingOnly ? '1' : '0'} />
 		<input type="hidden" name="verifiedOnly" value={verifiedOnly ? '1' : '0'} />
 		<input type="hidden" name="onboarding" value={onboarding} />
-		<input type="hidden" name="addedIds" value={addedIds.join(',')} />
+		<input type="hidden" name="addedIds" value={postedAddedIds.join(',')} />
+		<input
+			type="hidden"
+			name="confirmDuplicate"
+			value={duplicateActive && confirmDuplicate ? '1' : ''}
+		/>
+		{#if locked}
+			<!-- Gesperrte Radios werden nicht mitgeschickt. -->
+			<input type="hidden" name="mode" value={mode} />
+		{/if}
 		<input type="hidden" name="removedCount" value={selection.removed} />
 		<input type="hidden" name="sampleUserId" value={sample?.id ?? ''} />
 
@@ -356,7 +454,7 @@
 				<Card title="Empfänger">
 					<div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
 						<span class="tnum text-[30px] leading-none font-semibold tracking-[-0.02em] text-ink"
-							>{formatNumber(selection.recipients.length)}</span
+							>{formatNumber(postedIds.length)}</span
 						>
 						<span class="text-[14px] text-ink-500">
 							Empfänger: {formatNumber(selection.matched)} aus dem Filter{#if selection.removed > 0},
@@ -365,7 +463,13 @@
 								)} einzeln hinzugefügt{/if}
 						</span>
 					</div>
-					{#if selection.removed > 0 || selection.added > 0}
+					{#if locked}
+						<Notice class="mt-4">
+							Die Empfänger dieser Rundmail stehen fest. Ein erneuter Versuch geht nur an sie, neue
+							Empfänger brauchen eine neue Rundmail.
+						</Notice>
+					{/if}
+					{#if !locked && (selection.removed > 0 || selection.added > 0)}
 						<button
 							type="button"
 							class="focus-ring mt-2 cursor-pointer rounded-sm border-0 bg-transparent p-0 text-[13px] font-medium text-violet-700 hover:underline"
@@ -378,81 +482,84 @@
 						</Notice>
 					{/if}
 
-					<div class="mt-5 border-t border-ink-100 pt-5">
-						<p class="text-label m-0 mb-2 text-ink-500">Vorlagen</p>
-						<div class="inline-flex max-w-full flex-wrap gap-0.5 rounded-md bg-ink-100/70 p-1">
-							{#each AUDIENCE_PRESETS as preset (preset.value)}
-								<button
-									type="button"
-									aria-pressed={activePreset === preset.value}
-									onclick={() => applyPreset(preset)}
-									class="focus-ring cursor-pointer rounded-[7px] border-0 px-3 py-1.5 text-sm whitespace-nowrap transition-[background,color,box-shadow] duration-150 {activePreset ===
-									preset.value
-										? 'bg-white font-semibold text-ink shadow-segment'
-										: 'bg-transparent font-medium text-ink-500 hover:text-ink'}"
-									>{preset.label}</button
-								>
-							{/each}
-						</div>
-					</div>
-
-					<fieldset class="m-0 mt-5 border-0 p-0">
-						<legend class="text-label mb-2 p-0 text-ink-500">Abo</legend>
-						<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
-							{#each AUDIENCE_GROUPS as group (group.value)}
-								<label
-									class="flex cursor-pointer items-center gap-3 rounded-md border border-ink/7 px-3.5 py-2.5 hover:bg-violet-50"
-								>
-									<input
-										type="checkbox"
-										value={group.value}
-										bind:group={groups}
-										class="size-4 accent-ink"
-									/>
-									<span class="min-w-0 flex-1 text-[14px] font-semibold text-ink"
-										>{group.label}</span
+					<!-- Ab dem Versand gesperrt: ein disabled fieldset sperrt alle Felder darin. -->
+					<fieldset disabled={locked} class="m-0 min-w-0 border-0 p-0 disabled:opacity-60">
+						<div class="mt-5 border-t border-ink-100 pt-5">
+							<p class="text-label m-0 mb-2 text-ink-500">Vorlagen</p>
+							<div class="inline-flex max-w-full flex-wrap gap-0.5 rounded-md bg-ink-100/70 p-1">
+								{#each AUDIENCE_PRESETS as preset (preset.value)}
+									<button
+										type="button"
+										aria-pressed={activePreset === preset.value}
+										onclick={() => applyPreset(preset)}
+										class="focus-ring cursor-pointer rounded-[7px] border-0 px-3 py-1.5 text-sm whitespace-nowrap transition-[background,color,box-shadow] duration-150 {activePreset ===
+										preset.value
+											? 'bg-white font-semibold text-ink shadow-segment'
+											: 'bg-transparent font-medium text-ink-500 hover:text-ink'}"
+										>{preset.label}</button
 									>
-									<span class="tnum text-[13px] text-ink-500"
-										>{formatNumber(groupCounts[group.value] ?? 0)}</span
+								{/each}
+							</div>
+						</div>
+
+						<fieldset class="m-0 mt-5 border-0 p-0">
+							<legend class="text-label mb-2 p-0 text-ink-500">Abo</legend>
+							<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+								{#each AUDIENCE_GROUPS as group (group.value)}
+									<label
+										class="flex cursor-pointer items-center gap-3 rounded-md border border-ink/7 px-3.5 py-2.5 hover:bg-violet-50"
 									>
-								</label>
-							{/each}
-						</div>
-					</fieldset>
+										<input
+											type="checkbox"
+											value={group.value}
+											bind:group={groups}
+											class="size-4 accent-ink"
+										/>
+										<span class="min-w-0 flex-1 text-[14px] font-semibold text-ink"
+											>{group.label}</span
+										>
+										<span class="tnum text-[13px] text-ink-500"
+											>{formatNumber(groupCounts[group.value] ?? 0)}</span
+										>
+									</label>
+								{/each}
+							</div>
+						</fieldset>
 
-					<div class="mt-5 flex flex-col gap-2">
-						<p class="text-label m-0 text-ink-500">Bedingungen</p>
-						<label class="flex cursor-pointer items-center gap-3 text-[14px] text-ink">
-							<input type="checkbox" bind:checked={marketingOnly} class="size-4 accent-ink" />
-							Nur mit Marketing-Einwilligung
-						</label>
-						<label class="flex cursor-pointer items-center gap-3 text-[14px] text-ink">
-							<input type="checkbox" bind:checked={verifiedOnly} class="size-4 accent-ink" />
-							Nur bestätigte E-Mail
-						</label>
-						{#if !marketingOnly}
-							<Notice class="mt-1">
-								Ohne Einwilligung dürfen nur Mails raus, die keine Werbung sind, etwa wichtige
-								Änderungen am Produkt.
-							</Notice>
-						{/if}
-					</div>
-
-					<fieldset class="m-0 mt-5 border-0 p-0">
-						<legend class="text-label mb-2 p-0 text-ink-500">Onboarding</legend>
-						<div class="inline-flex gap-0.5 rounded-md bg-ink-100/70 p-1">
-							{#each ONBOARDING_OPTIONS as option (option.value)}
-								<label class={segmentClass}>
-									<input
-										type="radio"
-										value={option.value}
-										bind:group={onboarding}
-										class="sr-only"
-									/>
-									{option.label}
-								</label>
-							{/each}
+						<div class="mt-5 flex flex-col gap-2">
+							<p class="text-label m-0 text-ink-500">Bedingungen</p>
+							<label class="flex cursor-pointer items-center gap-3 text-[14px] text-ink">
+								<input type="checkbox" bind:checked={marketingOnly} class="size-4 accent-ink" />
+								Nur mit Marketing-Einwilligung
+							</label>
+							<label class="flex cursor-pointer items-center gap-3 text-[14px] text-ink">
+								<input type="checkbox" bind:checked={verifiedOnly} class="size-4 accent-ink" />
+								Nur bestätigte E-Mail
+							</label>
+							{#if !marketingOnly}
+								<Notice class="mt-1">
+									Ohne Einwilligung dürfen nur Mails raus, die keine Werbung sind, etwa wichtige
+									Änderungen am Produkt.
+								</Notice>
+							{/if}
 						</div>
+
+						<fieldset class="m-0 mt-5 border-0 p-0">
+							<legend class="text-label mb-2 p-0 text-ink-500">Onboarding</legend>
+							<div class="inline-flex gap-0.5 rounded-md bg-ink-100/70 p-1">
+								{#each ONBOARDING_OPTIONS as option (option.value)}
+									<label class={segmentClass}>
+										<input
+											type="radio"
+											value={option.value}
+											bind:group={onboarding}
+											class="sr-only"
+										/>
+										{option.label}
+									</label>
+								{/each}
+							</div>
+						</fieldset>
 					</fieldset>
 				</Card>
 
@@ -495,6 +602,7 @@
 										type="checkbox"
 										{checked}
 										onchange={() => toggle(user)}
+										disabled={locked}
 										aria-label="{user.firstName} {user.lastName} {checked
 											? 'entfernen'
 											: 'hinzufügen'}"
@@ -554,6 +662,7 @@
 							<span class="text-sm font-semibold text-ink">Betreff</span>
 							<input
 								name="subject"
+								readonly={locked}
 								bind:value={subject}
 								maxlength={MAX_SUBJECT_LENGTH}
 								required
@@ -566,11 +675,25 @@
 							<legend class="mb-1.5 p-0 text-sm font-semibold text-ink">Format</legend>
 							<div class="inline-flex gap-0.5 rounded-md bg-ink-100/70 p-1">
 								<label class={segmentClass}>
-									<input type="radio" name="mode" value="text" bind:group={mode} class="sr-only" />
+									<input
+										type="radio"
+										name="mode"
+										value="text"
+										bind:group={mode}
+										disabled={locked}
+										class="sr-only"
+									/>
 									Text
 								</label>
 								<label class={segmentClass}>
-									<input type="radio" name="mode" value="html" bind:group={mode} class="sr-only" />
+									<input
+										type="radio"
+										name="mode"
+										value="html"
+										bind:group={mode}
+										disabled={locked}
+										class="sr-only"
+									/>
 									HTML
 								</label>
 							</div>
@@ -580,6 +703,7 @@
 							<span class="text-sm font-semibold text-ink">Inhalt</span>
 							<textarea
 								name="body"
+								readonly={locked}
 								bind:value={body}
 								bind:this={bodyField}
 								rows="14"
@@ -600,7 +724,7 @@
 									class="focus-ring cursor-pointer rounded-md border border-ink-200 bg-white px-2 py-1 font-mono text-[12.5px] text-ink hover:bg-violet-50"
 									title={placeholder.label}
 									onclick={() => insertPlaceholder(placeholder.key)}
-									>{`{{${placeholder.key}}}`}</button
+									disabled={locked}>{`{{${placeholder.key}}}`}</button
 								>
 							{/each}
 						</div>
@@ -706,6 +830,16 @@
 						</div>
 					</div>
 
+					{#if !locked && duplicateActive && duplicate}
+						<Notice tone="error" title="Dieser Inhalt ging schon raus" class="mt-5">
+							{duplicate.message}
+							<label class="mt-3 flex items-center gap-2 font-medium text-ink">
+								<input type="checkbox" bind:checked={confirmDuplicate} class="accent-violet-700" />
+								Trotzdem noch einmal senden
+							</label>
+						</Notice>
+					{/if}
+
 					{#if phase === 'done'}
 						<div class="mt-5 flex flex-col gap-3 border-t border-ink-100 pt-5">
 							<p class="m-0 text-[14px] text-ink-500">
@@ -718,10 +852,14 @@
 					{:else}
 						{#if phase === 'retry'}
 							<p class="m-0 mt-5 text-[14px] text-ink-500">
-								Erneut senden schickt nur die fehlgeschlagenen Mails dieser Rundmail noch einmal,
-								dazu Empfänger, die du inzwischen dazugenommen hast. Wer sie schon hat, bekommt sie
-								nicht doppelt. Es braucht einen frischen Code.
+								Erneut senden schickt nur die fehlgeschlagenen Mails dieser Rundmail noch einmal, an
+								dieselben Empfänger. Wer sie schon hat, bekommt sie nicht doppelt. Es braucht einen
+								frischen Code. Für neue Empfänger oder einen anderen Inhalt startest du eine neue
+								Rundmail.
 							</p>
+							<div class="mt-3">
+								<Button type="button" variant="secondary" onclick={startNew}>Neue Rundmail</Button>
+							</div>
 							{#if contentChanged}
 								<Notice tone="error" class="mt-3">
 									Du hast Betreff, Format oder Inhalt geändert. Fehlgeschlagene gehen nur mit dem
@@ -754,8 +892,9 @@
 								variant="inverse"
 								icon={Send}
 								disabled={!validation.ok ||
-									recipientIds.length === 0 ||
+									postedIds.length === 0 ||
 									tooMany ||
+									(duplicateActive && !confirmDuplicate) ||
 									contentChanged ||
 									code.replace(/\s/g, '').length !== 6 ||
 									submitting.send}
@@ -763,7 +902,7 @@
 								{#if phase === 'retry'}
 									Fehlgeschlagene erneut senden
 								{:else}
-									An {formatNumber(recipientIds.length)} Empfänger senden
+									An {formatNumber(postedIds.length)} Empfänger senden
 								{/if}
 							</Button>
 						</div>
@@ -809,6 +948,11 @@
 									{#if row.audience}
 										<span class="block truncate text-[12px] text-ink-500" title={row.audience}
 											>{row.audience}</span
+										>
+									{/if}
+									{#if row.withoutMarketing > 0}
+										<span class="block text-[12px] text-ink-500"
+											>davon {formatNumber(row.withoutMarketing)} ohne Einwilligung</span
 										>
 									{/if}
 								</td>

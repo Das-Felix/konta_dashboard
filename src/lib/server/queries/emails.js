@@ -10,7 +10,7 @@
  */
 
 import { query, queryOne, viennaDayStart } from '#lib/server/db.js';
-import { dailySeries } from './shared.js';
+import { BROADCAST_UNCLEAR_SQL, dailySeries } from './shared.js';
 
 /** Wie `MAX_ATTEMPTS` in `konta_app/src/lib/server/email/send-once.js`. */
 export const MAX_ATTEMPTS = 3;
@@ -26,7 +26,12 @@ export const EMAIL_STATUS_FILTERS = {
 	laeuft: { label: 'Läuft', where: `l.status = 'PENDING'` }
 };
 
-const STALE_PENDING = `l.status = 'PENDING' AND l."updatedAt" < now() AT TIME ZONE 'UTC' - interval '15 minutes'`;
+/**
+ * Hängt: länger als 15 Minuten `PENDING`. Rundmail-Zeilen mit unklarem
+ * Ausgang zählen nicht, die bleiben bewusst `PENDING` und stehen unter
+ * /rundmail als „Unklar“ (sonst warnten /mails und die Nutzerseite für immer).
+ */
+const STALE_PENDING = `l.status = 'PENDING' AND l."updatedAt" < now() AT TIME ZONE 'UTC' - interval '15 minutes' AND NOT ${BROADCAST_UNCLEAR_SQL}`;
 
 /** @param {number} days */
 const since = (days) => `l."createdAt" >= ${viennaDayStart(days - 1)}`;

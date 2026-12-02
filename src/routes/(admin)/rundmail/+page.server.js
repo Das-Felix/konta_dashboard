@@ -8,6 +8,7 @@ import {
 	broadcastContentHash,
 	broadcastDedupeKey,
 	buildMessage,
+	describeDuplicate,
 	getBroadcastAccess,
 	getBroadcastConfig,
 	getLettermintClient,
@@ -20,6 +21,7 @@ import { verifyStepUp } from '#lib/server/manage/access.js';
 import { CONTENT_CHANGED, ManageError, sendBroadcast } from '#lib/server/manage/operations.js';
 import { LettermintError } from '#lib/server/lettermint.js';
 import {
+	findRecentSameContent,
 	getBroadcastProgress,
 	getRecipientsByIds,
 	listAudience,
@@ -217,11 +219,23 @@ export const actions = {
 			if (progress.hashes.some((value) => value !== hash)) {
 				return fail(409, { action: 'send', error: CONTENT_CHANGED });
 			}
-			const plan = planBroadcast(keys, progress.rows);
+			const retry = progress.hashes.length > 0;
+			if (!retry && field(form, 'confirmDuplicate') !== '1') {
+				// Derselbe Inhalt kürzlich schon unter einer anderen ID (etwa: Antwort
+				// verloren, Seite neu geladen, Mail noch einmal eingetippt).
+				const duplicate = describeDuplicate(await findRecentSameContent(hash, broadcastId));
+				if (duplicate) {
+					return fail(409, { action: 'send', duplicate, error: duplicate.message });
+				}
+			}
+			const plan = planBroadcast(keys, progress.rows, { retry });
 			if (plan.insert.length === 0 && plan.claim.length === 0) {
 				/** @type {string[]} */
 				const parts = [];
 				if (plan.alreadySent > 0) parts.push(`${plan.alreadySent} hatten die Mail schon`);
+				if (plan.notIncluded > 0) {
+					parts.push(`${plan.notIncluded} gehören nicht zu dieser Rundmail`);
+				}
 				if (plan.inProgress > 0) parts.push(`${plan.inProgress} sind noch offen oder unklar`);
 				if (plan.exhausted > 0) {
 					parts.push(
@@ -231,6 +245,7 @@ export const actions = {
 				return fail(409, {
 					action: 'send',
 					nothingToSend: true,
+					inProgress: plan.inProgress,
 					error: `Es gibt nichts zu senden: ${parts.join(', ')}. Es wurde nichts verschickt.`
 				});
 			}

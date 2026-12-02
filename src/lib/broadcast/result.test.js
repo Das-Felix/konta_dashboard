@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { describeResult } from './result.js';
+import { describeResult, isUncertainError, phaseAfter } from './result.js';
 
 const EMPTY = {
 	sent: 0,
@@ -10,6 +10,7 @@ const EMPTY = {
 	alreadySent: 0,
 	inProgress: 0,
 	exhausted: 0,
+	notIncluded: 0,
 	unrecorded: 0,
 	error: null
 };
@@ -55,5 +56,29 @@ describe('rundmail: ergebnis', () => {
 			summary: '2 fehlgeschlagen.',
 			canRetry: true
 		});
+	});
+});
+
+describe('rundmail: phase nach dem versand', () => {
+	it('abgeschlossen nur, wenn nichts mehr offen ist', () => {
+		expect(phaseAfter({ ...EMPTY, sent: 10, alreadySent: 3, exhausted: 2 })).toBe('done');
+		expect(phaseAfter({})).toBe('done');
+		expect(phaseAfter({ ...EMPTY, retryable: 1 })).toBe('retry');
+		expect(phaseAfter({ ...EMPTY, inProgress: 1 })).toBe('retry');
+		expect(phaseAfter({ ...EMPTY, unknown: 1 })).toBe('retry');
+		expect(phaseAfter({ ...EMPTY, unrecorded: 1 })).toBe('retry');
+		// „Nichts zu senden“, aber noch etwas offen: bleibt beim erneuten Versuch.
+		expect(phaseAfter({ inProgress: 2 })).toBe('retry');
+		expect(phaseAfter({ inProgress: 0 })).toBe('done');
+	});
+
+	it('nur 5xx oder keine Antwort heißt Ausgang offen', () => {
+		expect(isUncertainError(undefined)).toBe(true);
+		expect(isUncertainError(0)).toBe(true);
+		expect(isUncertainError(500)).toBe(true);
+		expect(isUncertainError(504)).toBe(true);
+		expect(isUncertainError(403)).toBe(false);
+		expect(isUncertainError(413)).toBe(false);
+		expect(isUncertainError(400)).toBe(false);
 	});
 });

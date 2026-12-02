@@ -167,12 +167,23 @@ die nicht mehr im Test sind.
   Höchstens 5000 Empfänger pro Rundmail.
 - **Erneut senden:** ein Entwurf behält seine `broadcastId`, bis du nach dem
   Versand „Neue Rundmail“ wählst (das leert Betreff, Inhalt und einzelne
-  Änderungen). Gab es Fehlgeschlagene, wird aus dem Knopf „Fehlgeschlagene
-  erneut senden“ (mit frischem Code): es gehen nur Mails dieser Rundmail
-  raus, die `FAILED` sind (höchstens 3 Versuche pro Empfänger), dazu
-  Empfänger, die inzwischen dazugekommen sind. Wer die Mail schon hat oder
-  bei wem sie noch offen ist, bekommt sie nicht noch einmal. Ist alles
-  verschickt, gibt es keinen Senden-Knopf mehr, nur „Neue Rundmail“.
+  Änderungen, mit Rückfrage, solange noch etwas offen ist). Ab dem ersten
+  Versand sind Empfänger und Inhalt gesperrt. Ist noch etwas offen
+  (fehlgeschlagen, unklar oder noch in Arbeit), wird aus dem Knopf
+  „Fehlgeschlagene erneut senden“ (mit frischem Code): es gehen nur Mails
+  dieser Rundmail raus, die `FAILED` sind (höchstens 3 Versuche pro
+  Empfänger). Neue Empfänger kommen dabei nie dazu, auch nicht, wenn
+  inzwischen mehr Konten zum Filter passen; dafür braucht es eine neue
+  Rundmail. Wer die Mail schon hat oder bei wem sie noch offen ist, bekommt
+  sie nicht noch einmal. Erst wenn nichts mehr offen ist, gibt es keinen
+  Senden-Knopf mehr, nur „Neue Rundmail“. Enter in einem Eingabefeld schickt
+  nie etwas ab, weder Testmail noch Versand.
+- **Gleicher Inhalt, neue Rundmail:** ging in den letzten 24 Stunden eine
+  Rundmail mit genau diesem Inhalt (gleicher `contentHash`) unter einer
+  anderen `broadcastId` raus, lehnt der Server den Versand vor dem Code ab.
+  Die Seite sagt wann und an wie viele, gesendet wird erst nach „Trotzdem
+  noch einmal senden“ (`confirmDuplicate=1`). Das fängt etwa eine verlorene
+  Antwort ab, nach der die Mail neu eingetippt wurde.
 
 ### Sicherheitskonzept
 
@@ -187,9 +198,16 @@ Schreibrolle, eine Verbindung pro Transaktion, nicht über MCP. Dazu:
    gelöscht, unbekannte ID) oder erfüllt ein nicht einzeln hinzugefügtes
    Konto „Nur mit Marketing-Einwilligung“ oder „Nur bestätigte E-Mail“
    inzwischen nicht mehr, geht nichts raus und die Seite lädt den aktuellen
-   Stand. Die Beschreibung der Auswahl im Protokoll baut der Server aus den
-   geprüften Filterwerten. Alle Prüfungen laufen vor dem Code: was daran
-   scheitert, verbraucht keinen.
+   Stand. Die Beschreibung der Auswahl im Protokoll (`metadata.audience`)
+   baut der Server aus den Filterwerten des Formulars (auf gültige Werte
+   geprüft) und der Zahl der entfernten und hinzugefügten Konten; ob der
+   Filter im Browser richtig angewendet wurde, prüft er nur für Einwilligung
+   und Bestätigung. Belastbar sind daher die Zahlen, die er selbst aus der
+   Datenbank zählt: `withoutMarketing` (ohne Marketing-Einwilligung) und
+   `withoutVerified` (ohne bestätigte E-Mail) in `metadata`. „Bisherige
+   Rundmails“ und die Rückfrage vor dem Versand zeigen „davon N ohne
+   Einwilligung“. Alle Prüfungen laufen vor dem Code: was daran scheitert,
+   verbraucht keinen.
 2. **Erst protokollieren, dann senden:** pro Empfänger entsteht vorab in einer
    Transaktion eine Zeile in `email_logs` (`type = 'broadcast'`, Status
    `PENDING`, `dedupeKey = broadcast:<broadcastId>:<userId>`, Admin, Betreff,
@@ -199,8 +217,10 @@ Schreibrolle, eine Verbindung pro Transaktion, nicht über MCP. Dazu:
    verschickt).
 3. **Eine ID, ein Inhalt:** `contentHash` ist SHA-256 über Format, Betreff und
    Inhalt. Kommt dieselbe `broadcastId` mit anderem Inhalt, wird abgelehnt.
-   Mit gleichem Inhalt ist es ein erneuter Versuch: neue Empfänger bekommen
-   eine Zeile, Zeilen `FAILED` mit weniger als 3 Versuchen werden in
+   Mit gleichem Inhalt ist es ein erneuter Versuch: es entstehen keine neuen
+   Zeilen (Empfänger ohne Zeile werden nicht beschickt und als „gehören
+   nicht zu dieser Rundmail“ gemeldet), Zeilen `FAILED` mit weniger als 3
+   Versuchen werden in
    derselben Transaktion auf `PENDING` gesetzt (beansprucht) und mit
    demselben Idempotency-Key noch einmal geschickt, alles andere wird
    übersprungen. Eine Advisory-Sperre pro `broadcastId` hält zwei
@@ -210,10 +230,12 @@ Schreibrolle, eine Verbindung pro Transaktion, nicht über MCP. Dazu:
    Batch der Reihe nach an: angenommene zählen als versendet, eine
    abgelehnte Mail (etwa ungültige Adresse) wird `FAILED` und der Rest des
    Batches geht gleich noch einmal raus (höchstens 10 Ablehnungen pro Batch).
-   Lässt sich nicht sagen, welche Mail abgelehnt wurde, ist der Rest
-   „Nicht versucht“. Nach Fehlern, bei denen weitere Anfragen sinnlos sind
-   (Token, Rechte, Drosselung), wird der Rest als `FAILED` „Nicht versucht“
-   markiert, ohne Versuch zu zählen. Lässt sich der Status nicht speichern,
+   Lässt sich nicht sagen, welche Mail abgelehnt wurde (422 ohne Index,
+   413), ist der Rest „Batch abgelehnt“ und das zählt als Versuch, damit es
+   sich nicht endlos wiederholt. Nach Fehlern, bei denen weitere Anfragen
+   sinnlos sind (Token, Rechte, Drosselung, eigene Fehler), wird der Batch
+   `FAILED` und der Rest der Rundmail „Nicht versucht“, beides ohne einen
+   Versuch zu zählen (ein falscher Token schöpft also keine Empfänger aus). Lässt sich der Status nicht speichern,
    stoppt der Versand und eine Logzeile `BROADCAST STATUS NOT RECORDED` nennt
    `broadcastId` und Message-IDs.
 5. **Unklarer Ausgang:** bei Zeitüberschreitung, Netzwerkfehler, Serverfehler
@@ -222,11 +244,15 @@ Schreibrolle, eine Verbindung pro Transaktion, nicht über MCP. Dazu:
    zweimal erneut raus (Lettermint liefert für schon angenommene Mails das
    ursprüngliche Ergebnis). Meldet Lettermint dabei 409 für einzelne Keys
    (nach einem 5xx bleibt ein Key 24 Stunden gesperrt), sind genau diese
-   unklar und der Rest geht raus. Bleibt der Ausgang offen, bleiben die
+   unklar und der Rest dieses Batches geht raus; weitere Batches gehen dann
+   nicht mehr raus („Nicht versucht“), ebenso wenn Lettermint selbst einen
+   offenen Ausgang meldet. Bleibt der Ausgang offen, bleiben die
    Zeilen `PENDING` mit „Unklar, ob angenommen: …“ in `error`, zählen als
    „unklar“ (nicht als fehlgeschlagen) und der Rest der Rundmail ist „Nicht
    versucht“. Unklare Zeilen werden bewusst nie automatisch erneut gesendet:
-   bitte in Lettermint prüfen, ob die Mail raus ist.
+   bitte in Lettermint prüfen, ob die Mail raus ist. Unter `/mails` gelten
+   sie nicht als „Hängt“ (sie warten auf diese Prüfung, nicht auf den
+   Versand), Mails der App unverändert.
 6. **Protokoll:** `company_audit_logs` gilt pro Unternehmen und passt nicht
    zu einer Rundmail. Das Protokoll sind die `email_logs`-Zeilen (auch unter
    `/mails` mit Typ „Rundmail“ und in der Zeitleiste der Konten) und eine
@@ -236,10 +262,27 @@ Grenzen: der Inhalt der Mail wird nicht gespeichert, nur Betreff, Format,
 Auswahl und sein Fingerabdruck. Die Drosselung der Testmails liegt wie die
 der Codes im Speicher des Prozesses (eine Instanz). Der Versand läuft
 innerhalb der Anfrage, bei 5000 Empfängern also eine Weile; ein
-Proxy-Zeitlimit davor sollte großzügig sein. Kommt die Antwort nicht an,
-bleibt die Seite stehen und sagt, dass der Versand noch laufen kann;
-„Bisherige Rundmails“ zeigt den Stand, ein erneuter Klick ist ein sicherer
-erneuter Versuch (hängende Zeilen erscheinen unter `/mails` als „Hängt“).
+Proxy-Zeitlimit davor sollte großzügig sein. Endet der Versand
+ohne klare Antwort (5xx oder keine Antwort), bleibt die Seite stehen und sagt, dass der
+Versand noch laufen kann; „Bisherige Rundmails“ zeigt den Stand, ein
+erneuter Klick ist ein sicherer erneuter Versuch (Zeilen, die noch `PENDING`
+sind, bleiben dabei unangetastet; hängende erscheinen unter `/mails` als
+„Hängt“). Lehnt dagegen schon der Server die Anfrage ab (4xx, etwa 2FA
+abgelaufen, CSRF oder Anfrage zu groß), lief nichts, und der Entwurf bleibt
+bearbeitbar.
+
+Die Abfragen für Fortschritt, „Bisherige Rundmails“ und den gleichen Inhalt
+suchen in `email_logs` nach `metadata->>'broadcastId'` bzw.
+`metadata->>'contentHash'`. Ohne Index ist das ein Scan über die Tabelle,
+bei einer großen `email_logs` lohnen sich (in der Datenbank der App, das
+Dashboard legt keine Indizes an):
+
+```sql
+CREATE INDEX CONCURRENTLY email_logs_broadcast_id
+  ON email_logs ((metadata->>'broadcastId')) WHERE type = 'broadcast';
+CREATE INDEX CONCURRENTLY email_logs_broadcast_hash
+  ON email_logs ((metadata->>'contentHash')) WHERE type = 'broadcast';
+```
 
 ### Einrichtung
 

@@ -263,6 +263,38 @@ const TAG_NAME = /\/?([a-zA-Z][a-zA-Z0-9-]*)/y;
 const HREF = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i;
 
 /**
+ * Ende eines Tags (`>`), ab dem Zeichen nach dem Tag-Namen. Ein `>` in einem
+ * Attributwert in Anführungszeichen (`title=">"`) beendet den Tag nicht.
+ * `-1`, wenn der Tag bis zum Ende offen bleibt. Jedes Zeichen wird nur einmal
+ * angesehen.
+ *
+ * @param {string} html
+ * @param {number} from
+ * @returns {number}
+ */
+function tagEnd(html, from) {
+	const length = html.length;
+	let index = from;
+	while (index < length) {
+		const char = html[index];
+		if (char === '>') return index;
+		if (char === '=') {
+			index += 1;
+			while (index < length && /\s/.test(html[index])) index += 1;
+			const quote = html[index];
+			if (quote === '"' || quote === "'") {
+				const close = html.indexOf(quote, index + 1);
+				if (close === -1) return -1;
+				index = close + 1;
+			}
+			continue;
+		}
+		index += 1;
+	}
+	return -1;
+}
+
+/**
  * Text eines Links: Beschriftung und Adresse, wenn sie sich unterscheiden.
  * Nur http(s)- und mailto-Adressen, alles andere bleibt bloßer Text.
  *
@@ -332,7 +364,7 @@ export function htmlToText(html) {
 			}
 			continue;
 		}
-		const end = html.indexOf('>', TAG_NAME.lastIndex);
+		const end = tagEnd(html, TAG_NAME.lastIndex);
 		if (end === -1) break; // offener Tag bis zum Ende: wie im Browser weg
 		const tag = name[1].toLowerCase();
 		const closing = name[0][0] === '/';
@@ -438,21 +470,61 @@ export function renderBroadcast(content, vars) {
 	return renderPrepared(prepareBroadcast(content), vars);
 }
 
-// Ein Tag vom `<` bis zum nächsten `<` oder `>` (auch ein offener am Ende).
-const TAG_PATTERN = /<[a-zA-Z/!][^<>]*/g;
 const HAS_PLACEHOLDER = /\{\{\s*[A-Za-z_]+\s*\}\}/;
+/** Inhalt dieser Elemente ist kein Text der Mail. */
+const RAW_ELEMENTS = new Map(
+	['style', 'script'].map((name) => [name, new RegExp(`</${name}\\b`, 'gi')])
+);
 
 /**
- * Stehen Platzhalter in Tags oder Attributen (`<a href="{{companyName}}">`)?
- * Dort würden sie nur als Text escapt, das ergibt kaputte Links. Platzhalter
- * gehören im HTML in den Text.
+ * Stehen Platzhalter irgendwo außerhalb des Textes: in Tags oder Attributen
+ * (`<a href="{{companyName}}">`), in `<style>`, `<script>` oder Kommentaren?
+ * Dort würden sie nur als Text escapt, das ergibt kaputte Links oder Code.
+ * Platzhalter gehören im HTML in den Text. Derselbe Scanner wie
+ * `htmlToText`: Anführungszeichen in Attributen zählen, lineare Laufzeit.
  *
  * @param {string} html
  * @returns {boolean}
  */
 export function hasPlaceholderInTag(html) {
-	for (const match of html.matchAll(TAG_PATTERN)) {
-		if (HAS_PLACEHOLDER.test(match[0])) return true;
+	const length = html.length;
+	let index = 0;
+	while (index < length) {
+		const open = html.indexOf('<', index);
+		if (open === -1) return false;
+		if (html.startsWith('<!--', open)) {
+			const end = html.indexOf('-->', open + 4);
+			const comment = html.slice(open, end === -1 ? length : end + 3);
+			if (HAS_PLACEHOLDER.test(comment)) return true;
+			index = end === -1 ? length : end + 3;
+			continue;
+		}
+		TAG_NAME.lastIndex = open + 1;
+		const name = TAG_NAME.exec(html);
+		if (!name) {
+			const next = html[open + 1];
+			if (next === '!' || next === '?') {
+				const end = html.indexOf('>', open);
+				if (HAS_PLACEHOLDER.test(html.slice(open, end === -1 ? length : end + 1))) return true;
+				index = end === -1 ? length : end + 1;
+			} else {
+				index = open + 1;
+			}
+			continue;
+		}
+		const end = tagEnd(html, TAG_NAME.lastIndex);
+		if (HAS_PLACEHOLDER.test(html.slice(open, end === -1 ? length : end + 1))) return true;
+		if (end === -1) return false;
+		index = end + 1;
+
+		const pattern = name[0][0] === '/' ? undefined : RAW_ELEMENTS.get(name[1].toLowerCase());
+		if (pattern) {
+			pattern.lastIndex = index;
+			const close = pattern.exec(html);
+			const contentEnd = close ? close.index : length;
+			if (HAS_PLACEHOLDER.test(html.slice(index, contentEnd))) return true;
+			index = contentEnd;
+		}
 	}
 	return false;
 }
@@ -506,7 +578,7 @@ export function validateContent(input) {
 		return {
 			ok: false,
 			error:
-				'Platzhalter gehen im HTML nur im Text, nicht in Tags oder Attributen (etwa in einem Link).'
+				'Platzhalter gehen im HTML nur im Text, nicht in Tags, Attributen (etwa in einem Link), Kommentaren, <style> oder <script>.'
 		};
 	}
 	return { ok: true, content: { subject, mode, body } };

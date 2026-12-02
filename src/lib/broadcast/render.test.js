@@ -186,12 +186,33 @@ describe('rundmail: inhalt', () => {
 		).toEqual({
 			ok: false,
 			error:
-				'Platzhalter gehen im HTML nur im Text, nicht in Tags oder Attributen (etwa in einem Link).'
+				'Platzhalter gehen im HTML nur im Text, nicht in Tags, Attributen (etwa in einem Link), Kommentaren, <style> oder <script>.'
 		});
 		// Im Textmodus gibt es keine Tags.
 		expect(
 			validateContent({ subject: 'x', mode: 'text', body: '<a href="{{firstName}}">' }).ok
 		).toBe(true);
+	});
+
+	it('Platzhalter-Prüfung lässt sich nicht mit Zeichen in Attributwerten umgehen', () => {
+		expect(hasPlaceholderInTag('<a title=">" href="{{firstName}}">x</a>')).toBe(true);
+		expect(hasPlaceholderInTag("<img alt='<' src='{{firstName}}'>")).toBe(true);
+		expect(hasPlaceholderInTag('<img alt="<" src="{{firstName}}">')).toBe(true);
+		expect(hasPlaceholderInTag('<a title=">" href={{firstName}}>x</a>')).toBe(true);
+		expect(hasPlaceholderInTag('<a title = ">" href="x">{{firstName}}</a>')).toBe(false);
+		expect(hasPlaceholderInTag('<a href="{{firstName}}')).toBe(true);
+	});
+
+	it('Platzhalter in Kommentaren, <style> und <script> sind nicht erlaubt', () => {
+		expect(hasPlaceholderInTag('<!-- {{firstName}} -->')).toBe(true);
+		expect(hasPlaceholderInTag('<!-- x --><p>{{firstName}}</p>')).toBe(false);
+		expect(hasPlaceholderInTag('<style>.a{content:"{{firstName}}"}</style>')).toBe(true);
+		expect(hasPlaceholderInTag('<STYLE type="text/css">{{firstName}}</STYLE>')).toBe(true);
+		expect(hasPlaceholderInTag('<script>var a = "{{firstName}}";</script>')).toBe(true);
+		expect(hasPlaceholderInTag('<style>p{}</style><p>{{firstName}}</p>')).toBe(false);
+		expect(hasPlaceholderInTag('<script>/* <p> */</script>{{firstName}}')).toBe(false);
+		// Nicht geschlossen: der Rest zählt als Inhalt.
+		expect(hasPlaceholderInTag('<style>p{} {{firstName}}')).toBe(true);
 	});
 
 	it('Vorschau und Testmail nehmen dasselbe Beispiel', () => {
