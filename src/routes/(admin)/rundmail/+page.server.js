@@ -202,7 +202,7 @@ export const actions = {
 		 *
 		 * @type {string[]}
 		 */
-		let excluded = [];
+		let excluded;
 		try {
 			recipients = await getRecipientsByIds(ids);
 			if (recipients.length !== expectedCount) {

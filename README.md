@@ -167,6 +167,11 @@ die nicht mehr im Test sind.
   Name kann damit auch in einem Attribut ohne Anführungszeichen kein
   weiteres Attribut und kein Markup bilden. Im Textmodus entsteht das HTML
   aus der Vorlage, die Werte kommen kodiert dazu und werden nie zu Links.
+  Platzhalter dürfen dort nicht Teil einer Adresse sein
+  (`https://konta.at/{{firstName}}`, `hasPlaceholderInUrl`), sonst könnte
+  ein Name Host oder Pfad des Links ändern; zwischen Adresse und Platzhalter
+  gehört ein Leerzeichen. Leerzeichen und Tabs in den Klammern
+  (`{{ firstName }}`) sind erlaubt, Zeilenumbrüche nicht (das bleibt Text).
   Bedingte Kommentare für Outlook (`<!--[if mso]>…<![endif]-->`) gehen,
   solange kein Platzhalter darin steht.
 - **Vorschau** für einen gewählten Empfänger, HTML in einem vollständig
@@ -192,7 +197,10 @@ die nicht mehr im Test sind.
   ein Empfänger inzwischen die Einwilligung zurückgezogen oder keine
   bestätigte E-Mail mehr (bei gesetzter Bedingung, außer er war einzeln
   hinzugefügt), überspringt ihn der Server beim erneuten Versuch, sofern er
-  die Mail erneut bekäme, und meldet die Zahl. Wer die Mail schon hat oder bei wem sie noch offen ist, bekommt
+  die Mail erneut bekäme, und meldet die Zahl. Verbindlich entscheidet das
+  `sendBroadcast` unter der Sperre (`excludeFromClaim`): auch eine Zeile,
+  die bei der Prüfung noch offen war und inzwischen `FAILED` ist, wird für
+  so ein Konto nicht beansprucht. Wer die Mail schon hat oder bei wem sie noch offen ist, bekommt
   sie nicht noch einmal. Erst wenn nichts mehr offen ist, gibt es keinen
   Senden-Knopf mehr, nur „Neue Rundmail“. Enter in einem Eingabefeld schickt
   nie etwas ab, weder Testmail noch Versand.

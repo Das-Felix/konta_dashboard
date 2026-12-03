@@ -47,7 +47,9 @@ export const PLACEHOLDERS = /** @type {const} */ ([
  * @property {string} text
  */
 
-const PLACEHOLDER_PATTERN = /\{\{\s*([A-Za-z_]+)\s*\}\}/g;
+// Leerzeichen und Tabs in den Klammern sind erlaubt (`{{ firstName }}`),
+// Zeilenumbrüche nicht: das bleibt Text.
+const PLACEHOLDER_PATTERN = /\{\{[ \t]*([A-Za-z_]+)[ \t]*\}\}/g;
 // Steuerzeichen außer Tab und Zeilenumbrüchen.
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
@@ -176,10 +178,9 @@ export function linkify(text) {
 }
 
 /**
- * Bekannte Platzhalter in der Schreibweise `{{key}}`, ohne Leerraum oder
- * Zeilenumbruch in den Klammern. Nötig, bevor aus der Vorlage HTML entsteht:
- * sonst schnitte die Linkerkennung `{{ firstName }}` auseinander oder ein
- * Umbruch darin würde zu `<br>`.
+ * Bekannte Platzhalter in der Schreibweise `{{key}}`, ohne Leerraum in den
+ * Klammern. Nötig, bevor aus der Vorlage HTML entsteht: sonst schnitte die
+ * Linkerkennung `{{ firstName }}` an einer Adresse auseinander.
  *
  * @param {string} template
  * @returns {string}
@@ -189,6 +190,8 @@ export function canonicalPlaceholders(template) {
 		PLACEHOLDERS.some((entry) => entry.key === key) ? `{{${key}}}` : match
 	);
 }
+
+const HAS_PLACEHOLDER_IN_URL = /\{\{[A-Za-z_]+\}\}/;
 
 /**
  * Steht im Textmodus ein Platzhalter in einer Adresse, die verlinkt würde
@@ -205,7 +208,6 @@ export function hasPlaceholderInUrl(text) {
 	}
 	return false;
 }
-const HAS_PLACEHOLDER_IN_URL = /\{\{[A-Za-z_]+\}\}/;
 
 /**
  * Einfaches, mailtaugliches HTML-Gerüst.
@@ -583,7 +585,7 @@ export function renderBroadcast(content, vars) {
 	return renderPrepared(prepareBroadcast(content), vars);
 }
 
-const HAS_PLACEHOLDER = /\{\{\s*[A-Za-z_]+\s*\}\}/;
+const HAS_PLACEHOLDER = /\{\{[ \t]*[A-Za-z_]+[ \t]*\}\}/;
 /**
  * Elemente, deren Inhalt der Browser nicht als Markup liest (RAWTEXT,
  * RCDATA, Skript): bis zum passenden End-Tag ist alles Inhalt, auch ein

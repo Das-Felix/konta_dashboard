@@ -273,20 +273,29 @@ describe('rundmail: inhalt', () => {
 		expect(htmlToText('<!--[if mso]>Outlook<![endif]--><p>Alle</p>')).toBe('Alle');
 	});
 
-	it('Textmodus: Platzhalter mit Leerraum oder Umbruch in den Klammern', () => {
+	it('Textmodus: Platzhalter mit Leerraum in den Klammern', () => {
 		const mail = renderBroadcast(
 			{
 				subject: 'Hi {{ firstName }}',
 				mode: 'text',
-				body: 'Hallo {{ firstName\n}}, mehr unter https://konta.at/x'
+				body: 'Hallo {{ firstName\t}}, mehr unter https://konta.at/x {{ lastName }}'
 			},
+			{ firstName: 'Anna', lastName: 'Berg', companyName: '' }
+		);
+		expect(mail.html).toContain(
+			'Hallo Anna, mehr unter <a href="https://konta.at/x" style="color:#5b2da8">https://konta.at/x</a> Berg'
+		);
+		expect(mail.html).not.toContain('{{');
+		expect(mail.html).toContain('<title>Hi Anna</title>');
+		expect(mail.text).toBe('Hallo Anna, mehr unter https://konta.at/x Berg');
+		// Ein Zeilenumbruch in den Klammern macht keinen Platzhalter.
+		const broken = renderBroadcast(
+			{ subject: 'x', mode: 'text', body: 'Hallo {{firstName\n}}' },
 			{ firstName: 'Anna', lastName: '', companyName: '' }
 		);
-		expect(mail.html).toContain('Hallo Anna, mehr unter <a href="https://konta.at/x"');
-		expect(mail.html).not.toContain('{{');
-		expect(mail.html).not.toContain('<br>');
-		expect(mail.html).toContain('<title>Hi Anna</title>');
-		expect(mail.text).toBe('Hallo Anna, mehr unter https://konta.at/x');
+		expect(broken.text).toBe('Hallo {{firstName\n}}');
+		expect(broken.html).toContain('Hallo {{firstName<br>');
+		expect(fillPlaceholders('{{\nfirstName}}', SAMPLE_RECIPIENT)).toBe('{{\nfirstName}}');
 		expect(canonicalPlaceholders('{{ firstName }} {{foo }} {{\tcompanyName}}')).toBe(
 			'{{firstName}} {{foo }} {{companyName}}'
 		);

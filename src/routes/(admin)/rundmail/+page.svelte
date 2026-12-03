@@ -778,6 +778,7 @@
 						<p class="m-0 text-[13px] text-ink-500">
 							{#if mode === 'text'}
 								Aus dem Text wird automatisch eine einfache HTML-Fassung mit Absätzen und Links.
+								Platzhalter gehen nicht in Adressen, lass dazwischen ein Leerzeichen.
 							{:else}
 								Die Text-Fassung für Mailprogramme ohne HTML entsteht automatisch. Platzhalter
 								werden in HTML sicher eingesetzt.
