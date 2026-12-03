@@ -45,12 +45,16 @@ export const COMPED_SOURCE = 'admin';
 
 /**
  * Freigeschaltet: aktiv, ohne dass jemand zahlt. Zählt nie als Umsatz.
+ * Das sind Freischaltungen aus /verwaltung und Abos, die jemand direkt in
+ * der Datenbank auf aktiv gesetzt hat: Die erkennt man daran, dass es kein
+ * Stripe-Abo dazu gibt. Gleiche Regel wie `isComped()` in
+ * `manage/operations.js`. Nie NULL.
  *
  * @param {string} alias Alias von `company_subscriptions`
  * @returns {string}
  */
 export function compedSql(alias) {
-	return `(${alias}.status = 'ACTIVE' AND coalesce(${alias}."lastSyncSource", '') = '${COMPED_SOURCE}')`;
+	return `(${alias}.status = 'ACTIVE' AND (coalesce(${alias}."lastSyncSource", '') = '${COMPED_SOURCE}' OR ${alias}."stripeSubscriptionId" IS NULL))`;
 }
 
 /**

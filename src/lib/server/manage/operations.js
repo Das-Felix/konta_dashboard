@@ -74,28 +74,38 @@ export function normalizeFlags(flags, allowed) {
 /**
  * Versionsmarke für den Abo-Zustand, gegen den der Admin entschieden hat.
  *
- * @param {Pick<SubscriptionState, 'status' | 'plan' | 'lastSyncSource'>} subscription
+ * @param {Pick<SubscriptionState, 'status' | 'plan' | 'lastSyncSource' | 'stripeSubscriptionId'>} subscription
  * @returns {string}
  */
 export function subscriptionVersion(subscription) {
-	return [subscription.status, subscription.plan, subscription.lastSyncSource ?? ''].join(':');
+	return [
+		subscription.status,
+		subscription.plan,
+		subscription.lastSyncSource ?? '',
+		subscription.stripeSubscriptionId ?? ''
+	].join(':');
 }
 
 /**
- * Freigeschaltet heißt: aktiv ohne Stripe, gesetzt von /verwaltung.
+ * Freigeschaltet heißt: aktiv ohne Stripe. Entweder gesetzt von /verwaltung
+ * oder direkt in der Datenbank (dann gibt es kein Stripe-Abo dazu). Gleiche
+ * Regel wie `compedSql()` in `queries/shared.js`.
  *
- * @param {Pick<SubscriptionState, 'status' | 'lastSyncSource'>} subscription
+ * @param {Pick<SubscriptionState, 'status' | 'lastSyncSource' | 'stripeSubscriptionId'>} subscription
  * @returns {boolean}
  */
 export function isComped(subscription) {
-	return subscription.status === 'ACTIVE' && subscription.lastSyncSource === COMPED_SOURCE;
+	return (
+		subscription.status === 'ACTIVE' &&
+		(subscription.lastSyncSource === COMPED_SOURCE || !subscription.stripeSubscriptionId)
+	);
 }
 
 /**
  * Zahlt das Konto gerade über Stripe? Dann bleibt das Abo bei Stripe, sonst
  * überschreiben sich Webhook und Freischaltung gegenseitig.
  *
- * @param {Pick<SubscriptionState, 'status' | 'lastSyncSource'>} subscription
+ * @param {Pick<SubscriptionState, 'status' | 'lastSyncSource' | 'stripeSubscriptionId'>} subscription
  * @returns {boolean}
  */
 export function isPayingViaStripe(subscription) {
@@ -259,7 +269,15 @@ export function grantPlan({ companyId, plan, expected, actor }) {
 				'Dieses Konto zahlt über Stripe. Freischalten geht erst, wenn das Abo dort beendet ist.'
 			);
 		}
-		if (isComped(subscription) && subscription.plan === tier) return { changed: false };
+		// Eine Freischaltung direkt aus der Datenbank wird hier übernommen (Quelle
+		// und Audit-Eintrag), auch wenn der Tarif gleich bleibt.
+		if (
+			isComped(subscription) &&
+			subscription.plan === tier &&
+			subscription.lastSyncSource === COMPED_SOURCE
+		) {
+			return { changed: false };
+		}
 
 		await db.query(
 			`UPDATE company_subscriptions

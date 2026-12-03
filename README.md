@@ -60,7 +60,11 @@ Unter `/verwaltung` (unten in der Seitenleiste) gibt es zwei Änderungen:
 - **Tarif freischalten** für Freunde und interne Teams: Status `ACTIVE` mit
   dem gewählten Tarif, ohne Stripe und ohne Enddatum, markiert mit
   `lastSyncSource = 'admin'`. Das Dashboard zeigt solche Abos als
-  „Freigeschaltet“ und zählt sie nie als zahlend oder zum MRR. Beenden setzt
+  „Freigeschaltet“ und zählt sie nie als zahlend oder zum MRR. Dasselbe gilt
+  für Abos, die direkt in der Datenbank auf `ACTIVE` gesetzt wurden: ohne
+  `stripeSubscriptionId` zahlt niemand. Sie lassen sich unter `/verwaltung`
+  wie jede Freischaltung ändern oder beenden; „Tarif ändern“ übernimmt sie
+  dabei mit Markierung und Audit-Eintrag. Beenden setzt
   das Konto auf Test zurück (mit dem ursprünglichen Testende, meist also
   schreibgesperrt) oder auf gekündigt, wenn es früher über Stripe gezahlt hat.
   Konten, die gerade über Stripe zahlen, lassen sich nicht freischalten.
