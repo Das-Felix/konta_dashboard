@@ -155,7 +155,10 @@ die nicht mehr im Test sind.
   `{{lastName}}` und `{{companyName}}`. Im Textmodus entsteht eine einfache
   HTML-Fassung, im HTML-Modus eine Text-Fassung (`src/lib/broadcast/render.js`,
   dieselben Funktionen für Vorschau und Versand). Namen werden in HTML immer
-  escapt.
+  escapt. Im HTML-Modus sind Platzhalter nur im Text erlaubt, nicht in Tags,
+  Attributen, Kommentaren, `<style>` oder `<script>`; die Prüfung liest Tags
+  wie der HTML-Tokenizer des Browsers (Werte mit und ohne Anführungszeichen)
+  und lehnt im Zweifel ab.
 - **Vorschau** für einen gewählten Empfänger, HTML in einem vollständig
   abgeschotteten `<iframe sandbox="">` (keine Skripte, kein Same-Origin).
 - **Testmail an mich:** geht nur an die eigene Adresse, mit `[Test]` im
@@ -172,18 +175,30 @@ die nicht mehr im Test sind.
   (fehlgeschlagen, unklar oder noch in Arbeit), wird aus dem Knopf
   „Fehlgeschlagene erneut senden“ (mit frischem Code): es gehen nur Mails
   dieser Rundmail raus, die `FAILED` sind (höchstens 3 Versuche pro
-  Empfänger). Neue Empfänger kommen dabei nie dazu, auch nicht, wenn
-  inzwischen mehr Konten zum Filter passen; dafür braucht es eine neue
-  Rundmail. Wer die Mail schon hat oder bei wem sie noch offen ist, bekommt
+  Empfänger). Die Liste zeigt dann genau die Empfänger dieser Rundmail
+  (gelöschte Konten fallen weg), auch wenn sie inzwischen nicht mehr zum
+  Filter passen. Neue Empfänger kommen nie dazu, auch nicht, wenn inzwischen
+  mehr Konten zum Filter passen; dafür braucht es eine neue Rundmail. Hat
+  ein Empfänger inzwischen die Einwilligung zurückgezogen oder keine
+  bestätigte E-Mail mehr (bei gesetzter Bedingung, außer er war einzeln
+  hinzugefügt), überspringt ihn der Server beim erneuten Versuch und meldet
+  die Zahl. Wer die Mail schon hat oder bei wem sie noch offen ist, bekommt
   sie nicht noch einmal. Erst wenn nichts mehr offen ist, gibt es keinen
   Senden-Knopf mehr, nur „Neue Rundmail“. Enter in einem Eingabefeld schickt
   nie etwas ab, weder Testmail noch Versand.
 - **Gleicher Inhalt, neue Rundmail:** ging in den letzten 24 Stunden eine
   Rundmail mit genau diesem Inhalt (gleicher `contentHash`) unter einer
-  anderen `broadcastId` raus, lehnt der Server den Versand vor dem Code ab.
+  anderen `broadcastId` raus (gezählt werden nur Mails `SENT` oder `PENDING`,
+  nicht fehlgeschlagene), lehnt der Server den Versand vor dem Code ab.
   Die Seite sagt wann und an wie viele, gesendet wird erst nach „Trotzdem
   noch einmal senden“ (`confirmDuplicate=1`). Das fängt etwa eine verlorene
-  Antwort ab, nach der die Mail neu eingetippt wurde.
+  Antwort ab, nach der die Mail neu eingetippt wurde. Gilt auch für einen
+  erneuten Versuch, bei dem noch keine Zeilen angelegt waren (erste Anfrage
+  ohne Antwort).
+- **Unklarer Ausgang:** gibt es Rundmail-Mails mit unklarem Ausgang (siehe
+  unten), zeigt `/rundmail` oben ihre Gesamtzahl, unabhängig von den 50
+  Einträgen unter „Bisherige Rundmails“ (auch im MCP-Tool `broadcasts` als
+  `unclearTotal`).
 
 ### Sicherheitskonzept
 
@@ -249,7 +264,10 @@ Schreibrolle, eine Verbindung pro Transaktion, nicht über MCP. Dazu:
    offenen Ausgang meldet. Bleibt der Ausgang offen, bleiben die
    Zeilen `PENDING` mit „Unklar, ob angenommen: …“ in `error`, zählen als
    „unklar“ (nicht als fehlgeschlagen) und der Rest der Rundmail ist „Nicht
-   versucht“. Unklare Zeilen werden bewusst nie automatisch erneut gesendet:
+   versucht“. Das gilt auch, wenn nach einem offenen Ausgang eine spätere
+   Anfrage desselben Batches abgelehnt wird (etwa 429 oder 422 ohne Index):
+   Mails, die in der Anfrage mit offenem Ausgang dabei waren, bleiben unklar
+   und werden nie `FAILED`, die Rundmail bricht ab. Unklare Zeilen werden bewusst nie automatisch erneut gesendet:
    bitte in Lettermint prüfen, ob die Mail raus ist. Unter `/mails` gelten
    sie nicht als „Hängt“ (sie warten auf diese Prüfung, nicht auf den
    Versand), Mails der App unverändert.
@@ -257,6 +275,10 @@ Schreibrolle, eine Verbindung pro Transaktion, nicht über MCP. Dazu:
    zu einer Rundmail. Das Protokoll sind die `email_logs`-Zeilen (auch unter
    `/mails` mit Typ „Rundmail“ und in der Zeitleiste der Konten) und eine
    Logzeile `[verwaltung]` mit Admin, `broadcastId`, Betreff und Zahlen.
+   `metadata` (Admin, Auswahl, Zählungen) hält immer den Stand des ersten
+   Versands: die Schreibrolle darf `metadata` bewusst nicht ändern. Schickt
+   ein anderer Admin Fehlgeschlagene erneut, steht das nur in der Logzeile
+   `[verwaltung]` dieses Versuchs, nicht in den Zeilen.
 
 Grenzen: der Inhalt der Mail wird nicht gespeichert, nur Betreff, Format,
 Auswahl und sein Fingerabdruck. Die Drosselung der Testmails liegt wie die

@@ -203,6 +203,40 @@ describe('rundmail: inhalt', () => {
 		expect(hasPlaceholderInTag('<a href="{{firstName}}')).toBe(true);
 	});
 
+	it('liest Attribute wie der Browser (Werte ohne Anführungszeichen)', () => {
+		// In einem Wert ohne Anführungszeichen sind `=` und Anführungszeichen
+		// gewöhnliche Zeichen: href bekommt hier den Platzhalter ohne Anführungszeichen.
+		const injected = `<p>Hallo <a b=x"=" c='y" d>' href={{companyName}}>Link</a></p>`;
+		expect(hasPlaceholderInTag(injected)).toBe(true);
+		expect(validateContent({ subject: 'x', mode: 'html', body: injected }).ok).toBe(false);
+		const inTitle = `<a b=x"=" title='y" d>{{companyName}}'>`;
+		expect(hasPlaceholderInTag(inTitle)).toBe(true);
+		expect(validateContent({ subject: 'x', mode: 'html', body: inTitle }).ok).toBe(false);
+		// Gegenproben, wie Chromium sie liest:
+		// führendes `=` ist Teil des Namens, der Wert danach normal in Anführungszeichen
+		expect(hasPlaceholderInTag('<a =x=">">{{firstName}}</a>')).toBe(false);
+		// Anführungszeichen mitten im Namen öffnen keinen Wert
+		expect(hasPlaceholderInTag(`<a b"c=">" d>{{firstName}}</a>`)).toBe(false);
+		// … aber `b"=` beginnt einen Wert, der hier nie endet: vorsichtshalber abgelehnt
+		expect(hasPlaceholderInTag(`<a b"=">{{firstName}}`)).toBe(true);
+		// Wert ohne Anführungszeichen endet am Leerraum, dann neues Attribut
+		expect(hasPlaceholderInTag(`<a b=x c=">">{{firstName}}</a>`)).toBe(false);
+		// `/` vor einem Attribut, `=` nach Leerraum
+		expect(hasPlaceholderInTag(`<img / alt = ">" >{{firstName}}`)).toBe(false);
+		expect(hasPlaceholderInTag(`<img//alt='>{{firstName}}'>`)).toBe(true);
+		// fehlender Wert: `>` beendet den Tag
+		expect(hasPlaceholderInTag(`<a href=>{{firstName}}</a>`)).toBe(false);
+	});
+
+	it('Platzhalter in Konstrukten, die der Browser als Kommentar liest, sind nicht erlaubt', () => {
+		expect(hasPlaceholderInTag('</{{firstName}}>')).toBe(true);
+		expect(hasPlaceholderInTag('<?x {{firstName}}>')).toBe(true);
+		expect(hasPlaceholderInTag('<!x {{firstName}}>')).toBe(true);
+		expect(hasPlaceholderInTag('<style></style-x>{{firstName}}</style>')).toBe(true);
+		// Skript mit `<!--`: das Ende kann sich verschieben, der Rest zählt mit.
+		expect(hasPlaceholderInTag('<script><!--<script></script>{{firstName}}</script>')).toBe(true);
+	});
+
 	it('Platzhalter in Kommentaren, <style> und <script> sind nicht erlaubt', () => {
 		expect(hasPlaceholderInTag('<!-- {{firstName}} -->')).toBe(true);
 		expect(hasPlaceholderInTag('<!-- x --><p>{{firstName}}</p>')).toBe(false);

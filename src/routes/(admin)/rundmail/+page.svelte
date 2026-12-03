@@ -56,7 +56,35 @@
 	/** @type {import('#lib/broadcast/audience.js').AudienceFilter} */
 	const filter = $derived({ groups, marketingOnly, verifiedOnly, onboarding });
 	const selection = $derived(selectRecipients(users, filter, removed, added));
-	const tooMany = $derived(rundmail ? selection.recipients.length > rundmail.maxRecipients : false);
+	/**
+	 * `draft`: noch nicht abgeschickt. `retry`: abgeschickt, es ist noch etwas
+	 * offen (fehlgeschlagen, läuft noch oder Ausgang unklar). `done`: nichts
+	 * mehr zu tun. Ab `retry` sind Empfänger und Inhalt gesperrt.
+	 *
+	 * @type {import('#lib/broadcast/result.js').Phase}
+	 */
+	let phase = $state('draft');
+	const locked = $derived(phase !== 'draft');
+	/** Inhalt, mit dem diese Rundmail verschickt wurde. */
+	let sentContent = $state(
+		/** @type {import('#lib/broadcast/render.js').BroadcastContent | null} */ (null)
+	);
+	/** Empfänger, an die diese Rundmail ging. Ein erneuter Versuch bleibt bei ihnen. */
+	let sentIds = $state(/** @type {Set<string> | null} */ (null));
+	/** Davon beim ersten Versand einzeln hinzugefügt (ohne Prüfung der Bedingungen). */
+	let sentAddedIds = $state(/** @type {Set<string> | null} */ (null));
+	// Ab dem Versand: genau die Empfänger dieser Rundmail, die es noch gibt,
+	// unabhängig davon, ob sie noch zum Filter passen. Neu passende Konten
+	// kommen nicht dazu.
+	const fixedRecipients = $derived(
+		phase !== 'draft' && sentIds ? users.filter((user) => sentIds?.has(user.id)) : null
+	);
+	const recipients = $derived(fixedRecipients ?? selection.recipients);
+	/** Empfänger dieser Rundmail, die es nicht mehr gibt. */
+	const goneCount = $derived(
+		fixedRecipients && sentIds ? sentIds.size - fixedRecipients.length : 0
+	);
+	const tooMany = $derived(rundmail ? recipients.length > rundmail.maxRecipients : false);
 
 	/** Treffer pro Gruppe mit den übrigen Filtern (Einwilligung, E-Mail, Onboarding). */
 	const groupCounts = $derived.by(() => {
@@ -89,7 +117,7 @@
 	const listed = $derived(
 		term
 			? users.filter((user) => matchesSearch(user, term)).slice(0, 50)
-			: selection.recipients.slice(0, shown)
+			: recipients.slice(0, shown)
 	);
 
 	/** @param {import('#lib/broadcast/audience.js').AudienceUser} user */
@@ -135,9 +163,7 @@
 	/** @type {'html' | 'text'} */
 	let previewPart = $state('html');
 	const sample = $derived(
-		(previewUserId && users.find((user) => user.id === previewUserId)) ||
-			selection.recipients[0] ||
-			null
+		(previewUserId && users.find((user) => user.id === previewUserId)) || recipients[0] || null
 	);
 	// Empfängerunabhängiges (Text-Fassung im HTML-Modus) nur einmal pro Änderung.
 	const prepared = $derived(prepareBroadcast({ subject, mode, body }));
@@ -162,34 +188,16 @@
 	// nicht.
 	const initialBroadcastId = () => data.rundmail?.broadcastId ?? '';
 	let broadcastId = $state(initialBroadcastId());
-	/**
-	 * `draft`: noch nicht abgeschickt. `retry`: abgeschickt, es ist noch etwas
-	 * offen (fehlgeschlagen, läuft noch oder Ausgang unklar). `done`: nichts
-	 * mehr zu tun. Ab `retry` sind Empfänger und Inhalt gesperrt.
-	 *
-	 * @type {import('#lib/broadcast/result.js').Phase}
-	 */
-	let phase = $state('draft');
-	const locked = $derived(phase !== 'draft');
-	/** Inhalt, mit dem diese Rundmail verschickt wurde. */
-	let sentContent = $state(
-		/** @type {import('#lib/broadcast/render.js').BroadcastContent | null} */ (null)
-	);
-	/** Empfänger, an die diese Rundmail ging. Ein erneuter Versuch bleibt bei ihnen. */
-	let sentIds = $state(/** @type {Set<string> | null} */ (null));
-	// Im erneuten Versuch: nur die ursprünglichen Empfänger, die es noch gibt
-	// und die noch zum (gesperrten) Filter passen. Neu passende Konten nach dem
-	// Neuladen kommen nicht dazu.
-	const postedRecipients = $derived(
-		phase !== 'draft' && sentIds
-			? selection.recipients.filter((user) => sentIds?.has(user.id))
-			: selection.recipients
-	);
+	const postedRecipients = $derived(recipients);
 	const postedIds = $derived(postedRecipients.map((user) => user.id));
 	// Einzeln hinzugefügt = in der Auswahl, aber nicht im Filter. Für diese
-	// prüft der Server Einwilligung und Bestätigung nicht nach.
+	// prüft der Server Einwilligung und Bestätigung nicht nach. Ab dem Versand
+	// zählt, was beim ersten Versand einzeln hinzugefügt war (ein Konto, das
+	// inzwischen die Gruppe gewechselt hat, gilt nicht als hinzugefügt).
 	const postedAddedIds = $derived(
-		postedRecipients.filter((user) => !matchesFilter(user, filter)).map((user) => user.id)
+		fixedRecipients
+			? fixedRecipients.filter((user) => sentAddedIds?.has(user.id)).map((user) => user.id)
+			: selection.recipients.filter((user) => !matchesFilter(user, filter)).map((user) => user.id)
 	);
 	const withoutConsent = $derived(postedRecipients.filter((user) => !user.marketing).length);
 	const historyRow = $derived(
@@ -246,6 +254,7 @@
 		phase = 'draft';
 		sentContent = null;
 		sentIds = null;
+		sentAddedIds = null;
 		duplicate = null;
 		confirmDuplicate = false;
 		sendNotice = null;
@@ -277,6 +286,7 @@
 		const submitted = validation.ok ? validation.content : null;
 		const submittedId = broadcastId;
 		const submittedIds = new Set(postedIds);
+		const submittedAddedIds = new Set(postedAddedIds);
 		const submittedKey = contentKey;
 		if (kind === 'send') {
 			const count = formatNumber(postedIds.length);
@@ -322,6 +332,7 @@
 						phase = 'retry';
 						sentContent ??= submitted;
 						sentIds ??= submittedIds;
+						sentAddedIds ??= submittedAddedIds;
 					}
 					await refreshAll().catch(() => {});
 					return;
@@ -338,6 +349,7 @@
 						};
 						sentContent = submitted;
 						sentIds ??= submittedIds;
+						sentAddedIds ??= submittedAddedIds;
 						phase = phaseAfter(outcome.result);
 						duplicate = null;
 						confirmDuplicate = false;
@@ -367,6 +379,7 @@
 						phase = 'retry';
 						sentContent ??= submitted;
 						sentIds ??= submittedIds;
+						sentAddedIds ??= submittedAddedIds;
 					}
 					// Bei Konflikten (Auswahl, Konten, Stand der Rundmail) die Daten
 					// neu laden, damit die Seite den aktuellen Stand zeigt. Die
@@ -418,6 +431,20 @@
 {:else if rundmail}
 	<!-- multipart: bis zu 5000 IDs und 100.000 Zeichen HTML wären urlencoded
 	     ein Vielfaches größer (siehe BODY_SIZE_LIMIT im README). -->
+	{#if rundmail.unclearTotal > 0}
+		<Notice tone="error" title="Ausgang unklar" class="mb-4">
+			{rundmail.unclearTotal === 1
+				? '1 Mail aus Rundmails hat einen unklaren Ausgang.'
+				: `${formatNumber(rundmail.unclearTotal)} Mails aus Rundmails haben einen unklaren Ausgang.`}
+			Bitte in Lettermint prüfen, ob sie raus sind. Sie werden nie automatisch erneut gesendet.
+			<a
+				href={resolve('/(admin)/mails?typ=broadcast')}
+				class="focus-ring rounded-sm font-medium text-violet-700 hover:underline"
+				>Im Mail-Protokoll ansehen</a
+			>
+		</Notice>
+	{/if}
+
 	<!-- Nur Enter abfangen, die Felder bleiben normal bedienbar. -->
 	<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 	<form
@@ -457,10 +484,15 @@
 							>{formatNumber(postedIds.length)}</span
 						>
 						<span class="text-[14px] text-ink-500">
-							Empfänger: {formatNumber(selection.matched)} aus dem Filter{#if selection.removed > 0},
-								{formatNumber(selection.removed)} entfernt{/if}{#if selection.added > 0}, {formatNumber(
-									selection.added
-								)} einzeln hinzugefügt{/if}
+							{#if fixedRecipients}
+								Empfänger dieser Rundmail{#if goneCount > 0}, {formatNumber(goneCount)}
+									{goneCount === 1 ? 'Konto gibt' : 'Konten gibt'} es nicht mehr{/if}
+							{:else}
+								Empfänger: {formatNumber(selection.matched)} aus dem Filter{#if selection.removed > 0},
+									{formatNumber(selection.removed)} entfernt{/if}{#if selection.added > 0}, {formatNumber(
+										selection.added
+									)} einzeln hinzugefügt{/if}
+							{/if}
 						</span>
 					</div>
 					{#if locked}
@@ -595,7 +627,9 @@
 					{:else}
 						<ul class="m-0 mt-3 list-none divide-y divide-ink-100 p-0">
 							{#each listed as user (user.id)}
-								{@const checked = isSelected(user, filter, removed, added)}
+								{@const checked = fixedRecipients
+									? (sentIds?.has(user.id) ?? false)
+									: isSelected(user, filter, removed, added)}
 								{@const inFilter = matchesFilter(user, filter)}
 								<li class="flex items-center gap-3 py-2.5">
 									<input
@@ -615,8 +649,12 @@
 												class="focus-ring truncate rounded-sm text-[14px] font-semibold text-ink hover:text-violet-700"
 												>{`${user.firstName} ${user.lastName}`.trim() || 'Ohne Namen'}</a
 											>
-											{#if !inFilter && checked}<Badge tone="soft">Hinzugefügt</Badge>{/if}
-											{#if inFilter && !checked}<Badge tone="neutral">Entfernt</Badge>{/if}
+											{#if !fixedRecipients && !inFilter && checked}<Badge tone="soft"
+													>Hinzugefügt</Badge
+												>{/if}
+											{#if !fixedRecipients && inFilter && !checked}<Badge tone="neutral"
+													>Entfernt</Badge
+												>{/if}
 										</span>
 										<span class="block truncate text-[12.5px] text-ink-500"
 											>{user.email}{user.companyName ? ` · ${user.companyName}` : ''}</span
@@ -645,9 +683,9 @@
 								</li>
 							{/each}
 						</ul>
-						{#if !term && selection.recipients.length > shown}
+						{#if !term && recipients.length > shown}
 							<Button variant="ghost" size="sm" class="mt-2" onclick={() => (shown += 100)}
-								>Weitere anzeigen ({formatNumber(selection.recipients.length - shown)})</Button
+								>Weitere anzeigen ({formatNumber(recipients.length - shown)})</Button
 							>
 						{/if}
 					{/if}
@@ -830,7 +868,7 @@
 						</div>
 					</div>
 
-					{#if !locked && duplicateActive && duplicate}
+					{#if duplicateActive && duplicate}
 						<Notice tone="error" title="Dieser Inhalt ging schon raus" class="mt-5">
 							{duplicate.message}
 							<label class="mt-3 flex items-center gap-2 font-medium text-ink">

@@ -195,12 +195,12 @@ describe('rundmail: empfänger', () => {
 		];
 		expect(
 			conditionViolations(list, { marketingOnly: true, verifiedOnly: true }, new Set(['d']))
-		).toEqual({ marketing: 2, verified: 1, total: 2 });
+		).toEqual({ marketing: 2, verified: 1, total: 2, ids: ['b', 'c'] });
 		expect(
 			conditionViolations(list, { marketingOnly: false, verifiedOnly: true }, new Set())
-		).toEqual({ marketing: 0, verified: 2, total: 2 });
+		).toEqual({ marketing: 0, verified: 2, total: 2, ids: ['c', 'd'] });
 		expect(
 			conditionViolations(list, { marketingOnly: false, verifiedOnly: false }, new Set())
-		).toEqual({ marketing: 0, verified: 0, total: 0 });
+		).toEqual({ marketing: 0, verified: 0, total: 0, ids: [] });
 	});
 });

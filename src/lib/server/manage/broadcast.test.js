@@ -454,6 +454,69 @@ describe('rundmail: versand', () => {
 		expect(result).toMatchObject({ sent: 5, failed: 0, unknown: 0 });
 	});
 
+	it('Zeitüberschreitung, dann 429: die Mails bleiben unklar, nie fehlgeschlagen', async () => {
+		let call = 0;
+		const result = await run({
+			chunkSize: 3,
+			sleep: async () => {},
+			sendBatch: async () => {
+				call += 1;
+				if (call === 1) {
+					throw new LettermintError('Lettermint antwortet nicht (Zeitüberschreitung).', {
+						status: 0,
+						code: 'TIMEOUT'
+					});
+				}
+				throw lmError(429, 'Too Many Requests');
+			}
+		});
+		expect(call).toBe(2);
+		expect(result).toMatchObject({ sent: 0, unknown: 3, failed: 2, retryable: 2 });
+		for (const index of [0, 1, 2]) {
+			expect(row(index).status).toBe('PENDING');
+			expect(row(index).error).toMatch(/^Unklar, ob angenommen: Lettermint 429/);
+		}
+		expect(row(3)).toMatchObject({ status: 'FAILED', attempts: 0 });
+		expect(row(3).error).toMatch(/^Nicht versucht: /);
+	});
+
+	it('Zeitüberschreitung, dann 422 ohne Index: unklar statt „Batch abgelehnt“', async () => {
+		let call = 0;
+		const result = await run({
+			chunkSize: 3,
+			sleep: async () => {},
+			sendBatch: async () => {
+				call += 1;
+				if (call === 1) throw lmError(502, 'Bad Gateway');
+				throw lmError(422, 'Something odd');
+			}
+		});
+		expect(call).toBe(2);
+		expect(result).toMatchObject({ unknown: 3, failed: 2 });
+		expect(row(0).status).toBe('PENDING');
+		expect(row(0).error).toMatch(/^Unklar, ob angenommen: /);
+		expect(row(4).error).toMatch(/^Nicht versucht: /);
+	});
+
+	it('Zeitüberschreitung, dann einzeln per Index abgelehnt: nur diese fehlgeschlagen', async () => {
+		let call = 0;
+		const result = await run({
+			chunkSize: 3,
+			recipients: recipients(3),
+			sleep: async () => {},
+			sendBatch: async (messages) => {
+				call += 1;
+				if (call === 1) throw lmError(503, 'Unavailable');
+				if (call === 2) {
+					throw lmError(422, 'invalid', { fields: { '1.to': ['invalid'] } });
+				}
+				return accept(messages);
+			}
+		});
+		expect(result).toMatchObject({ sent: 2, failed: 1, unknown: 0 });
+		expect(row(1).status).toBe('FAILED');
+	});
+
 	it('lässt Mails mit bleibend offenem Ausgang PENDING und versucht den Rest nicht', async () => {
 		const sendBatch = vi.fn(async () => {
 			throw new LettermintError('Lettermint antwortet nicht (Zeitüberschreitung).', {

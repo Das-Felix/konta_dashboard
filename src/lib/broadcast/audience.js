@@ -252,21 +252,26 @@ export function parseFilter(raw) {
  * @param {{ id: string, marketing: boolean, verified: boolean }[]} recipients
  * @param {Pick<AudienceFilter, 'marketingOnly' | 'verifiedOnly'>} filter
  * @param {Set<string>} added
- * @returns {{ marketing: number, verified: number, total: number }}
+ * @returns {{ marketing: number, verified: number, total: number, ids: string[] }}
  */
 export function conditionViolations(recipients, filter, added) {
 	let marketing = 0;
 	let verified = 0;
 	let total = 0;
+	/** @type {string[]} */
+	const ids = [];
 	for (const recipient of recipients) {
 		if (added.has(recipient.id)) continue;
 		const noMarketing = filter.marketingOnly && !recipient.marketing;
 		const notVerified = filter.verifiedOnly && !recipient.verified;
 		if (noMarketing) marketing += 1;
 		if (notVerified) verified += 1;
-		if (noMarketing || notVerified) total += 1;
+		if (noMarketing || notVerified) {
+			total += 1;
+			ids.push(recipient.id);
+		}
 	}
-	return { marketing, verified, total };
+	return { marketing, verified, total, ids };
 }
 
 /**

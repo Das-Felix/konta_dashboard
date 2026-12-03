@@ -121,7 +121,9 @@ export async function getBroadcastProgress(broadcastId, keys) {
 
 /**
  * Andere Rundmails mit genau diesem Inhalt aus den letzten 24 Stunden (gegen
- * doppelten Versand nach verlorener Antwort und neu geladener Seite).
+ * doppelten Versand nach verlorener Antwort und neu geladener Seite). Zählt
+ * nur Mails, die raus sind oder sein könnten (`SENT`, `PENDING`); eine
+ * Rundmail, bei der alles fehlgeschlagen ist, taucht nicht auf.
  *
  * @param {string} contentHash
  * @param {string} broadcastId die aktuelle, zählt nicht
@@ -133,6 +135,7 @@ export async function findRecentSameContent(contentHash, broadcastId) {
 			count(*) AS total
 		FROM email_logs l
 		WHERE l.type = 'broadcast'
+			AND l.status IN ('SENT', 'PENDING')
 			AND l.metadata->>'contentHash' = $1
 			AND l.metadata->>'broadcastId' <> $2
 			AND l."createdAt" > now() AT TIME ZONE 'UTC' - interval '24 hours'
@@ -145,6 +148,17 @@ export async function findRecentSameContent(contentHash, broadcastId) {
 		createdAt: new Date(row.createdAt),
 		total: Number(row.total)
 	}));
+}
+
+/**
+ * Alle Rundmail-Mails mit unklarem Ausgang, unabhängig von der Länge der
+ * Liste „Bisherige Rundmails“.
+ *
+ * @returns {Promise<number>}
+ */
+export async function countUnclearBroadcastMails() {
+	const [row] = await query(`SELECT count(*) AS unclear FROM email_logs l WHERE ${UNCLEAR_SQL}`);
+	return Number(row?.unclear ?? 0);
 }
 
 /**

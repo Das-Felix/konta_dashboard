@@ -490,6 +490,10 @@ function rejectedIndices(error, count, accepted) {
  *   `outcome_unknown`, ist danach `abort` gesetzt (Störung).
  * - Schwere Fehler (Token, Rechte, Drosselung): alle `FAILED` ohne Versuch,
  *   `abort` gesetzt.
+ * - Waren Mails schon in einer Anfrage mit offenem Ausgang dabei, werden sie
+ *   bei einer späteren Ablehnung des ganzen Batches (schwerer Fehler, 422
+ *   ohne Index, zu viele Ablehnungen) `UNKNOWN` statt `FAILED`, und `abort`
+ *   ist gesetzt. Einzeln per Index abgelehnte bleiben `FAILED`.
  *
  * @param {ChunkItem[]} items
  * @param {(messages: import('#lib/server/lettermint.js').LettermintMessage[]) => Promise<import('#lib/server/lettermint.js').SendResult[]>} sendBatch
@@ -536,6 +540,34 @@ export async function sendChunk(
 	let abortAfter = null;
 	/** @type {string | null} */
 	let firstError = null;
+	/**
+	 * Mails, die schon in einer Anfrage mit offenem Ausgang dabei waren. Sie
+	 * können bei Lettermint liegen, auch wenn eine spätere Anfrage abgelehnt
+	 * wird: sie werden nie `FAILED` (sonst gingen sie erneut raus), sondern
+	 * `UNKNOWN`.
+	 *
+	 * @type {Set<string>}
+	 */
+	const uncertain = new Set();
+	/**
+	 * Mails, die nach einer Ablehnung des ganzen Batches nicht mehr rausgehen.
+	 * Wer in einer Anfrage mit offenem Ausgang dabei war, bleibt unklar, und
+	 * dann bricht die Rundmail ab.
+	 *
+	 * @param {ChunkItem[]} list
+	 * @param {string} message
+	 * @param {{ error: string, attempted?: 0 | 1 }} failed
+	 */
+	const settle = (list, message, failed) => {
+		for (const item of list) {
+			if (uncertain.has(item.logId)) {
+				record(item, 'UNKNOWN', { error: unknownMessage(message) });
+				abort ??= message;
+			} else {
+				record(item, 'FAILED', failed);
+			}
+		}
+	};
 
 	while (pending.length > 0) {
 		/** @type {import('#lib/server/lettermint.js').SendResult[]} */
@@ -586,6 +618,7 @@ export async function sendChunk(
 
 			if (isUnknownOutcome(error)) {
 				if (retries < retryDelays.length) {
+					for (const item of rest) uncertain.add(item.logId);
 					await sleep(retryDelays[retries]);
 					retries += 1;
 					pending = rest;
@@ -600,8 +633,8 @@ export async function sendChunk(
 				// Token, Rechte, Drosselung oder eigener Fehler: Lettermint hat nichts
 				// angenommen, das zählt nicht als Versuch (sonst wären die Empfänger
 				// nach drei Läufen mit falschem Token ausgeschöpft).
-				for (const item of rest) record(item, 'FAILED', { error: message, attempted: 0 });
-				abort = message;
+				settle(rest, message, { error: message, attempted: 0 });
+				abort ??= message;
 				break;
 			}
 
@@ -609,9 +642,7 @@ export async function sendChunk(
 			if (!rejected) {
 				// Eingereicht und abgelehnt (422 ohne Index, 413): zählt als Versuch,
 				// damit sich das nicht endlos wiederholt.
-				for (const item of rest) {
-					record(item, 'FAILED', { error: clipError(`Batch abgelehnt: ${message}`) });
-				}
+				settle(rest, message, { error: clipError(`Batch abgelehnt: ${message}`) });
 				break;
 			}
 			for (const [index, text] of rejected) record(pending[index], 'FAILED', { error: text });
@@ -619,7 +650,7 @@ export async function sendChunk(
 			pending = pending.filter((_, index) => !accepted.has(index) && !rejected.has(index));
 			if (rejectedCount >= maxRejected && pending.length > 0) {
 				const reason = notAttemptedMessage(`${rejectedCount} Mails in diesem Batch abgelehnt.`);
-				for (const item of pending) record(item, 'FAILED', { error: reason, attempted: 0 });
+				settle(pending, message, { error: reason, attempted: 0 });
 				break;
 			}
 			continue;

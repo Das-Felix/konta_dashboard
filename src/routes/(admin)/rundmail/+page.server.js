@@ -21,6 +21,7 @@ import { verifyStepUp } from '#lib/server/manage/access.js';
 import { CONTENT_CHANGED, ManageError, sendBroadcast } from '#lib/server/manage/operations.js';
 import { LettermintError } from '#lib/server/lettermint.js';
 import {
+	countUnclearBroadcastMails,
 	findRecentSameContent,
 	getBroadcastProgress,
 	getRecipientsByIds,
@@ -36,7 +37,11 @@ export async function load({ locals }) {
 	}
 	if (access.status !== 'ready') return { access: { status: access.status }, rundmail: null };
 
-	const [audience, history] = await Promise.all([listAudience(), listBroadcasts()]);
+	const [audience, history, unclearTotal] = await Promise.all([
+		listAudience(),
+		listBroadcasts(),
+		countUnclearBroadcastMails()
+	]);
 	const config = getBroadcastConfig();
 	return {
 		access: { status: access.status },
@@ -47,6 +52,7 @@ export async function load({ locals }) {
 			broadcastId: randomUUID(),
 			audience,
 			history,
+			unclearTotal,
 			from: config.from,
 			replyTo: config.replyTo,
 			me: {
@@ -189,6 +195,8 @@ export const actions = {
 
 		/** @type {import('#lib/server/queries/broadcast.js').BroadcastRecipient[]} */
 		let recipients;
+		/** Beim erneuten Versuch übersprungen (Einwilligung oder Bestätigung fehlt jetzt). */
+		let skipped = 0;
 		try {
 			recipients = await getRecipientsByIds(ids);
 			if (recipients.length !== expectedCount) {
@@ -198,10 +206,25 @@ export const actions = {
 				});
 			}
 
+			const keys = recipients.map((recipient) => broadcastDedupeKey(broadcastId, recipient.id));
+			const progress = await getBroadcastProgress(broadcastId, keys);
+			const hash = broadcastContentHash(content.content);
+			if (progress.hashes.some((value) => value !== hash)) {
+				return fail(409, { action: 'send', error: CONTENT_CHANGED });
+			}
+			const retry = progress.hashes.length > 0;
+
 			// Der Filter lief im Browser auf dem Stand beim Laden der Seite.
-			// Einwilligung und Bestätigung zählen aber jetzt.
+			// Einwilligung und Bestätigung zählen aber jetzt. Beim ersten Versand
+			// geht dann nichts raus (die Seite zeigt den neuen Stand). Beim
+			// erneuten Versuch stehen die Empfänger fest: wer nicht mehr passt,
+			// wird übersprungen und bekommt die Mail sicher nicht.
 			const violations = conditionViolations(recipients, filter, added);
-			if (violations.total > 0) {
+			if (retry && violations.total > 0) {
+				const blocked = new Set(violations.ids);
+				recipients = recipients.filter((recipient) => !blocked.has(recipient.id));
+				skipped = violations.total;
+			} else if (violations.total > 0) {
 				/** @type {string[]} */
 				const reasons = [];
 				if (violations.marketing > 0)
@@ -213,13 +236,6 @@ export const actions = {
 				});
 			}
 
-			const keys = recipients.map((recipient) => broadcastDedupeKey(broadcastId, recipient.id));
-			const progress = await getBroadcastProgress(broadcastId, keys);
-			const hash = broadcastContentHash(content.content);
-			if (progress.hashes.some((value) => value !== hash)) {
-				return fail(409, { action: 'send', error: CONTENT_CHANGED });
-			}
-			const retry = progress.hashes.length > 0;
 			if (!retry && field(form, 'confirmDuplicate') !== '1') {
 				// Derselbe Inhalt kürzlich schon unter einer anderen ID (etwa: Antwort
 				// verloren, Seite neu geladen, Mail noch einmal eingetippt).
@@ -228,10 +244,19 @@ export const actions = {
 					return fail(409, { action: 'send', duplicate, error: duplicate.message });
 				}
 			}
-			const plan = planBroadcast(keys, progress.rows, { retry });
+			const plan = planBroadcast(
+				recipients.map((recipient) => broadcastDedupeKey(broadcastId, recipient.id)),
+				progress.rows,
+				{ retry }
+			);
 			if (plan.insert.length === 0 && plan.claim.length === 0) {
 				/** @type {string[]} */
 				const parts = [];
+				if (skipped > 0) {
+					parts.push(
+						`${skipped} haben inzwischen keine Einwilligung oder keine bestätigte E-Mail mehr`
+					);
+				}
 				if (plan.alreadySent > 0) parts.push(`${plan.alreadySent} hatten die Mail schon`);
 				if (plan.notIncluded > 0) {
 					parts.push(`${plan.notIncluded} gehören nicht zu dieser Rundmail`);
@@ -279,7 +304,7 @@ export const actions = {
 				config,
 				sendBatch: (messages) => client.sendBatch(messages)
 			});
-			return { action: 'send', broadcastId, result };
+			return { action: 'send', broadcastId, result: { ...result, skipped } };
 		} catch (err) {
 			if (err instanceof ManageError) return fail(409, { action: 'send', error: err.message });
 			console.error('[verwaltung] broadcast failed', { broadcastId, admin: manager.email }, err);

@@ -82,3 +82,11 @@ describe('rundmail: phase nach dem versand', () => {
 		expect(isUncertainError(400)).toBe(false);
 	});
 });
+
+describe('rundmail: übersprungene beim erneuten versuch', () => {
+	it('nennt Übersprungene', () => {
+		expect(describeResult({ ...EMPTY, sent: 2, retried: 2, skipped: 1 }, 3).summary).toBe(
+			'2 erneut versendet, 1 übersprungen, weil Einwilligung oder bestätigte E-Mail inzwischen fehlen.'
+		);
+	});
+});

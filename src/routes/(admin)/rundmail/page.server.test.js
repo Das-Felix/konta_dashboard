@@ -7,6 +7,7 @@ const queries = vi.hoisted(() => ({
 	getRecipientsByIds: vi.fn(),
 	getBroadcastProgress: vi.fn(),
 	findRecentSameContent: vi.fn(),
+	countUnclearBroadcastMails: vi.fn(),
 	listAudience: vi.fn(),
 	listBroadcasts: vi.fn()
 }));
@@ -150,5 +151,70 @@ describe('rundmail: aktion senden', () => {
 		expect(result.status).toBe(409);
 		expect(result.data).toMatchObject({ nothingToSend: true, inProgress: 1 });
 		expect(verifyStepUp).not.toHaveBeenCalled();
+	});
+
+	it('überspringt beim erneuten Versuch, wer die Einwilligung zurückgezogen hat', async () => {
+		const { broadcastContentHash, broadcastDedupeKey } = await import('#lib/server/broadcast.js');
+		queries.getRecipientsByIds.mockResolvedValue([
+			{ id: 'u1', email: 'a@x.at', marketing: false, verified: true },
+			{ id: 'u2', email: 'b@x.at', marketing: true, verified: true }
+		]);
+		queries.getBroadcastProgress.mockResolvedValue({
+			hashes: [
+				broadcastContentHash({
+					subject: 'Neu bei Konta',
+					mode: 'text',
+					body: 'Hallo {{firstName}}'
+				})
+			],
+			rows: [
+				{ dedupeKey: broadcastDedupeKey(BROADCAST_ID, 'u1'), status: 'FAILED', attempts: 1 },
+				{ dedupeKey: broadcastDedupeKey(BROADCAST_ID, 'u2'), status: 'FAILED', attempts: 1 }
+			]
+		});
+		const result = await send();
+		expect(result).toMatchObject({ action: 'send', result: { skipped: 1 } });
+		expect(sendBroadcast).toHaveBeenCalledTimes(1);
+		expect(
+			sendBroadcast.mock.calls[0][0].recipients.map((/** @type {{ id: string }} */ r) => r.id)
+		).toEqual(['u2']);
+	});
+
+	it('erneuter Versuch nur mit Übersprungenen: nichts zu senden, mit Grund', async () => {
+		const { broadcastContentHash, broadcastDedupeKey } = await import('#lib/server/broadcast.js');
+		queries.getRecipientsByIds.mockResolvedValue([
+			{ id: 'u1', email: 'a@x.at', marketing: false, verified: true },
+			{ id: 'u2', email: 'b@x.at', marketing: true, verified: true }
+		]);
+		queries.getBroadcastProgress.mockResolvedValue({
+			hashes: [
+				broadcastContentHash({
+					subject: 'Neu bei Konta',
+					mode: 'text',
+					body: 'Hallo {{firstName}}'
+				})
+			],
+			rows: [
+				{ dedupeKey: broadcastDedupeKey(BROADCAST_ID, 'u1'), status: 'FAILED', attempts: 1 },
+				{ dedupeKey: broadcastDedupeKey(BROADCAST_ID, 'u2'), status: 'SENT', attempts: 1 }
+			]
+		});
+		const result = await send();
+		expect(result.status).toBe(409);
+		expect(result.data.error).toContain(
+			'1 haben inzwischen keine Einwilligung oder keine bestätigte E-Mail mehr'
+		);
+		expect(sendBroadcast).not.toHaveBeenCalled();
+	});
+
+	it('beim ersten Versand blockiert fehlende Einwilligung weiterhin alles', async () => {
+		queries.getRecipientsByIds.mockResolvedValue([
+			{ id: 'u1', email: 'a@x.at', marketing: false, verified: true },
+			{ id: 'u2', email: 'b@x.at', marketing: true, verified: true }
+		]);
+		const result = await send();
+		expect(result.status).toBe(409);
+		expect(result.data.error).toContain('ohne Marketing-Einwilligung');
+		expect(sendBroadcast).not.toHaveBeenCalled();
 	});
 });

@@ -240,7 +240,7 @@ function decodeEntities(value) {
 /** Inhalt dieser Elemente gehört nicht in die Text-Fassung. */
 const SKIPPED_ELEMENTS = ['head', 'style', 'script', 'title'];
 const SKIPPED_END = new Map(
-	SKIPPED_ELEMENTS.map((name) => [name, new RegExp(`</${name}\\b`, 'gi')])
+	SKIPPED_ELEMENTS.map((name) => [name, new RegExp(`</${name}(?=[\\t\\n\\f\\r />])`, 'gi')])
 );
 /** Nach diesen schließenden Tags beginnt ein neuer Absatz. */
 const BLOCK_ELEMENTS = new Set([
@@ -262,9 +262,16 @@ const BLOCK_ELEMENTS = new Set([
 const TAG_NAME = /\/?([a-zA-Z][a-zA-Z0-9-]*)/y;
 const HREF = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i;
 
+/** Leerraum im Sinne des HTML-Tokenizers (CR wird vorher zu LF). */
+const TAG_SPACE = new Set(['\t', '\n', '\f', '\r', ' ']);
+
 /**
- * Ende eines Tags (`>`), ab dem Zeichen nach dem Tag-Namen. Ein `>` in einem
- * Attributwert in Anführungszeichen (`title=">"`) beendet den Tag nicht.
+ * Ende eines Tags (`>`), ab dem Zeichen nach `<` bzw. `</` und dem Anfang
+ * des Tag-Namens. Folgt den Zuständen des HTML-Tokenizers für Tags
+ * (Tag-Name, vor/in/nach dem Attributnamen, vor dem Wert, Wert in doppelten,
+ * einfachen oder ohne Anführungszeichen, nach dem Wert, `/`): ein `>` in
+ * einem Wert in Anführungszeichen beendet den Tag nicht, in einem Wert ohne
+ * Anführungszeichen sind `=` und Anführungszeichen gewöhnliche Zeichen.
  * `-1`, wenn der Tag bis zum Ende offen bleibt. Jedes Zeichen wird nur einmal
  * angesehen.
  *
@@ -273,23 +280,67 @@ const HREF = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i;
  * @returns {number}
  */
 function tagEnd(html, from) {
-	const length = html.length;
-	let index = from;
-	while (index < length) {
+	/** @type {'tagName' | 'beforeName' | 'name' | 'afterName' | 'beforeValue' | 'double' | 'single' | 'unquoted' | 'afterQuoted' | 'selfClosing'} */
+	let state = 'tagName';
+	for (let index = from; index < html.length; index += 1) {
 		const char = html[index];
-		if (char === '>') return index;
-		if (char === '=') {
-			index += 1;
-			while (index < length && /\s/.test(html[index])) index += 1;
-			const quote = html[index];
-			if (quote === '"' || quote === "'") {
-				const close = html.indexOf(quote, index + 1);
-				if (close === -1) return -1;
-				index = close + 1;
-			}
-			continue;
+		const space = TAG_SPACE.has(char);
+		switch (state) {
+			case 'tagName':
+				if (space) state = 'beforeName';
+				else if (char === '/') state = 'selfClosing';
+				else if (char === '>') return index;
+				break;
+			case 'beforeName':
+				if (space) break;
+				if (char === '/') state = 'selfClosing';
+				else if (char === '>') return index;
+				// Auch ein führendes `=` gehört zum Namen.
+				else state = 'name';
+				break;
+			case 'name':
+				if (space) state = 'afterName';
+				else if (char === '/') state = 'selfClosing';
+				else if (char === '=') state = 'beforeValue';
+				else if (char === '>') return index;
+				break;
+			case 'afterName':
+				if (space) break;
+				if (char === '/') state = 'selfClosing';
+				else if (char === '=') state = 'beforeValue';
+				else if (char === '>') return index;
+				else state = 'name';
+				break;
+			case 'beforeValue':
+				if (space) break;
+				if (char === '"') state = 'double';
+				else if (char === "'") state = 'single';
+				else if (char === '>') return index;
+				else state = 'unquoted';
+				break;
+			case 'double':
+				if (char === '"') state = 'afterQuoted';
+				break;
+			case 'single':
+				if (char === "'") state = 'afterQuoted';
+				break;
+			case 'unquoted':
+				if (space) state = 'beforeName';
+				else if (char === '>') return index;
+				break;
+			case 'afterQuoted':
+				if (space) state = 'beforeName';
+				else if (char === '/') state = 'selfClosing';
+				else if (char === '>') return index;
+				else state = 'name';
+				break;
+			case 'selfClosing':
+				if (char === '>') return index;
+				// Sonst wie im Zustand vor dem Attributnamen, mit diesem Zeichen.
+				if (space) state = 'beforeName';
+				else if (char !== '/') state = 'name';
+				break;
 		}
-		index += 1;
 	}
 	return -1;
 }
@@ -473,7 +524,7 @@ export function renderBroadcast(content, vars) {
 const HAS_PLACEHOLDER = /\{\{\s*[A-Za-z_]+\s*\}\}/;
 /** Inhalt dieser Elemente ist kein Text der Mail. */
 const RAW_ELEMENTS = new Map(
-	['style', 'script'].map((name) => [name, new RegExp(`</${name}\\b`, 'gi')])
+	['style', 'script'].map((name) => [name, new RegExp(`</${name}(?=[\\t\\n\\f\\r />])`, 'gi')])
 );
 
 /**
@@ -503,7 +554,9 @@ export function hasPlaceholderInTag(html) {
 		const name = TAG_NAME.exec(html);
 		if (!name) {
 			const next = html[open + 1];
-			if (next === '!' || next === '?') {
+			// `<!…>`, `<?…>` und `</` ohne Buchstaben danach (`</{{x}}>`) liest
+			// der Browser als Kommentar bis zum nächsten `>`.
+			if (next === '!' || next === '?' || (next === '/' && open + 2 < length)) {
 				const end = html.indexOf('>', open);
 				if (HAS_PLACEHOLDER.test(html.slice(open, end === -1 ? length : end + 1))) return true;
 				index = end === -1 ? length : end + 1;
@@ -521,7 +574,12 @@ export function hasPlaceholderInTag(html) {
 		if (pattern) {
 			pattern.lastIndex = index;
 			const close = pattern.exec(html);
-			const contentEnd = close ? close.index : length;
+			let contentEnd = close ? close.index : length;
+			// `<!--` in einem Skript kann dessen Ende verschieben (escaped
+			// Script-Zustände). Dann zählt vorsichtshalber der ganze Rest.
+			if (name[1].toLowerCase() === 'script' && html.slice(index, contentEnd).includes('<!--')) {
+				contentEnd = length;
+			}
 			if (HAS_PLACEHOLDER.test(html.slice(index, contentEnd))) return true;
 			index = contentEnd;
 		}

@@ -16,6 +16,7 @@ import { formatNumber } from '#lib/format.js';
  * @property {number} unknown
  * @property {number} retried
  * @property {number} [notIncluded]
+ * @property {number} [skipped] beim erneuten Versuch übersprungen: keine Einwilligung oder keine bestätigte E-Mail mehr
  * @property {number} alreadySent
  * @property {number} inProgress
  * @property {number} exhausted
@@ -57,6 +58,11 @@ export function describeResult(result, maxAttempts) {
 	if (result.notIncluded) {
 		parts.push(
 			`${count(result.notIncluded)} neu ausgewählte nicht dabei (dafür braucht es eine neue Rundmail)`
+		);
+	}
+	if (result.skipped) {
+		parts.push(
+			`${count(result.skipped)} übersprungen, weil Einwilligung oder bestätigte E-Mail inzwischen fehlen`
 		);
 	}
 	if (result.inProgress > 0) {
