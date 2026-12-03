@@ -23,6 +23,20 @@ export const ACTIVITY_SOURCE = `(
 )`;
 
 /**
+ * Anfang von `email_logs.error` bei Rundmail-Zeilen, deren Ausgang bei
+ * Lettermint unklar ist (bleiben `PENDING`, siehe `sendChunk`).
+ */
+export const BROADCAST_UNCLEAR_PREFIX = 'Unklar, ob angenommen:';
+
+/**
+ * SQL-Bedingung (Alias `l` für `email_logs`): Rundmail-Zeile mit unklarem
+ * Ausgang. Solche Zeilen hängen nicht, sie warten auf eine Prüfung in
+ * Lettermint und stehen unter /rundmail als „Unklar“. Nie NULL (sonst
+ * wäre `NOT …` für Zeilen ohne Fehlertext ebenfalls NULL).
+ */
+export const BROADCAST_UNCLEAR_SQL = `(l.type = 'broadcast' AND l.status = 'PENDING' AND coalesce(l.error, '') LIKE '${BROADCAST_UNCLEAR_PREFIX}%')`;
+
+/**
  * `lastSyncSource` eines Abos, das ein Admin unter /verwaltung ohne Stripe
  * freigeschaltet hat (Freunde, interne Teams). Die App kennt sonst nur
  * `redirect`, `webhook` und `app`.

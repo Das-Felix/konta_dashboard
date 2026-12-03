@@ -228,7 +228,9 @@ export const EMAIL_TYPES = {
 	account_reset: { label: 'Konto zurücksetzen', group: 'Konto' },
 	support_request: { label: 'Supportanfrage (an uns)', group: 'Support' },
 	support_request_confirmation: { label: 'Supportanfrage bestätigt', group: 'Support' },
-	notification: { label: 'Benachrichtigung', group: 'Benachrichtigung' }
+	notification: { label: 'Benachrichtigung', group: 'Benachrichtigung' },
+	// Nur aus /rundmail des Dashboards.
+	broadcast: { label: 'Rundmail', group: 'Rundmail' }
 };
 
 /**

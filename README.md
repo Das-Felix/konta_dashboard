@@ -20,6 +20,7 @@ Gestaltung nach dem Konta-Styleguide (Tokens 1:1 aus `konta_app/src/routes/layou
 | `/mails`       | Plattform-Mails aus `email_logs`: versendet, fehlgeschlagen, übersprungen, hängende Versände, Verlauf pro Tag, Aufschlüsselung nach Typ und ein durchsuchbares Protokoll mit Filter nach Status und Typ                                                                                                                                                                                                                                                                           |
 | `/aktivitaet`  | Änderungsprotokoll über alle Unternehmen mit Vorher und Nachher, fehlgeschlagene Logins der letzten 24 Stunden                                                                                                                                                                                                                                                                                                                                                                    |
 | `/analytics`   | OpenPanel: Besucher, Sessions, Seitenaufrufe, meistbesuchte Seiten, wichtige Ereignisse, Live-Strom mit aufgelösten Kontonamen                                                                                                                                                                                                                                                                                                                                                    |
+| `/rundmail`    | Nur für `MANAGE_EMAILS`: Rundmails über Lettermint an ausgewählte Konten, mit Vorschau und Testmail (siehe [Rundmail](#rundmail))                                                                                                                                                                                                                                                                                                                                                 |
 | `/verwaltung`  | Nur für `MANAGE_EMAILS`: Feature-Flags setzen und Tarife ohne Stripe freischalten (siehe [Verwaltung](#verwaltung))                                                                                                                                                                                                                                                                                                                                                               |
 | `/landingpage` | Zweites OpenPanel-Projekt (Website): Besucher, Sessions, Absprungrate, Sessiondauer, meistbesuchte Seiten, Quellen, UTM-Quellen und Kampagnen, Länder, Geräte, Browser, Betriebssysteme                                                                                                                                                                                                                                                                                           |
 
@@ -114,11 +115,234 @@ GRANT SELECT (id, "companyId", plan, status, "lastSyncSource", "stripeSubscripti
 		"stripeSyncedAt", "lastSyncSource", "updatedAt")
 	ON company_subscriptions TO konta_dashboard_manage;
 GRANT INSERT ON company_audit_logs TO konta_dashboard_manage;
+-- Rundmail (/rundmail): Zeilen anlegen, fehlgeschlagene erneut beanspruchen,
+-- Versandstatus setzen, Inhalt einer Rundmail-ID prüfen (metadata.contentHash).
+GRANT SELECT (id, "dedupeKey", type, status, attempts, metadata),
+	INSERT (id, "userId", "companyId", "toEmail", type, "dedupeKey", status, attempts,
+		metadata, "createdAt", "updatedAt"),
+	UPDATE (status, attempts, "messageId", error, "sentAt", "toEmail", "updatedAt")
+	ON email_logs TO konta_dashboard_manage;
 ```
+
+Spaltenrechte begrenzen nur Spalten, keine Zeilen: technisch könnte die Rolle
+Status und Fehlertext auch von Mails der App in `email_logs` ändern. Der Code
+filtert jede Änderung auf die eigenen Zeilen (`dedupeKey` der Rundmail,
+`type = 'broadcast'`, eigene IDs). Wer das hart absichern will, nimmt Row
+Level Security, etwa `ALTER TABLE email_logs ENABLE ROW LEVEL SECURITY` mit
+`CREATE POLICY rundmail ON email_logs TO konta_dashboard_manage USING (type =
+'broadcast') WITH CHECK (type = 'broadcast')` und einer Lese-Policy für
+`konta_dashboard`. Vorher prüfen, mit welcher Rolle die App schreibt: nur der
+Eigentümer der Tabelle und Rollen mit `BYPASSRLS` sind davon ausgenommen.
 
 Dann `DATABASE_WRITE_URL` mit dieser Rolle und `MANAGE_EMAILS` setzen.
 `TWO_FACTOR_SECRET_KEY` muss gesetzt sein, und das eigene Konta-Konto braucht
 2FA.
+
+## Rundmail
+
+Unter `/rundmail` (unten in der Seitenleiste, wie die Verwaltung) gehen Mails
+an viele Konten auf einmal, zum Beispiel eine Aktion zu Weihnachten an alle,
+die nicht mehr im Test sind.
+
+- **Empfänger:** Gruppen nach Abo (Zahlend, Zahlung offen, Freigeschaltet,
+  Test läuft, Test abgelaufen, Gekündigt, Kein Abo) mit Vorlagen wie „Nicht
+  mehr im Test“, dazu „Nur mit Marketing-Einwilligung“ und „Nur bestätigte
+  E-Mail“ (beide standardmäßig an) und Onboarding. Ein Test mit Testende in
+  der Vergangenheit zählt als abgelaufen, Freigeschaltete nie als zahlend.
+  Einzelne Konten lassen sich aus dem Ergebnis entfernen oder über die Suche
+  dazunehmen. Die Filterlogik liegt in `src/lib/broadcast/audience.js`.
+- **Inhalt:** Betreff und Text oder HTML, Platzhalter `{{firstName}}`,
+  `{{lastName}}` und `{{companyName}}`. Im Textmodus entsteht eine einfache
+  HTML-Fassung, im HTML-Modus eine Text-Fassung (`src/lib/broadcast/render.js`,
+  dieselben Funktionen für Vorschau und Versand). Namen werden in HTML immer
+  escapt. Im HTML-Modus sind Platzhalter nur im Text erlaubt, nicht in Tags,
+  Attributen, Kommentaren, `<style>`, `<script>`, `<title>` und ähnlichen
+  Elementen und nicht nach `<svg>`, `<math>` oder `<![CDATA[`. Diese Prüfung
+  (`hasPlaceholderInTag`) folgt dem HTML-Tokenizer des Browsers, soweit es
+  dafür nötig ist, und lehnt im Zweifel ab; eine Garantie ist sie nicht.
+  Deshalb gibt es eine zweite Schicht: eingesetzte Werte werden in HTML
+  vollständig kodiert (`encodePlaceholderValue`: alles außer Buchstaben und
+  Ziffern, also auch Leerraum, `=`, Anführungszeichen, Backtick und
+  Satzzeichen, als numerische Zeichenreferenz; Umlaute bleiben lesbar). Ein
+  Name kann damit auch in einem Attribut ohne Anführungszeichen kein
+  weiteres Attribut und kein Markup bilden. Im Textmodus entsteht das HTML
+  aus der Vorlage, die Werte kommen kodiert dazu und werden nie zu Links.
+  Platzhalter dürfen dort nicht Teil einer Adresse sein
+  (`https://konta.at/{{firstName}}`, `hasPlaceholderInUrl`), sonst könnte
+  ein Name Host oder Pfad des Links ändern; zwischen Adresse und Platzhalter
+  gehört ein Leerzeichen. Leerzeichen und Tabs in den Klammern
+  (`{{ firstName }}`) sind erlaubt, Zeilenumbrüche nicht (das bleibt Text).
+  Bedingte Kommentare für Outlook (`<!--[if mso]>…<![endif]-->`) gehen,
+  solange kein Platzhalter darin steht.
+- **Vorschau** für einen gewählten Empfänger, HTML in einem vollständig
+  abgeschotteten `<iframe sandbox="">` (keine Skripte, kein Same-Origin).
+- **Testmail an mich:** geht nur an die eigene Adresse, mit `[Test]` im
+  Betreff, ohne Code und ohne Eintrag in `email_logs`. Höchstens 10 in 15
+  Minuten.
+- **Versand** über die Broadcast-Route von Lettermint (`/v1/send/batch`, 100
+  Mails pro Anfrage, eine Mail pro Empfänger). Lettermint hängt dort selbst
+  einen Abmeldelink an und überspringt abgemeldete oder gesperrte Adressen.
+  Höchstens 5000 Empfänger pro Rundmail.
+- **Erneut senden:** ein Entwurf behält seine `broadcastId`, bis du nach dem
+  Versand „Neue Rundmail“ wählst (das leert Betreff, Inhalt und einzelne
+  Änderungen, mit Rückfrage, solange noch etwas offen ist). Ab dem ersten
+  Versand sind Empfänger und Inhalt gesperrt. Ist noch etwas offen
+  (fehlgeschlagen, unklar oder noch in Arbeit), wird aus dem Knopf
+  „Fehlgeschlagene erneut senden“ (mit frischem Code): es gehen nur Mails
+  dieser Rundmail raus, die `FAILED` sind (höchstens 3 Versuche pro
+  Empfänger). Die Liste zeigt dann genau die Empfänger dieser Rundmail
+  (gelöschte Konten fallen weg), auch wenn sie inzwischen nicht mehr zum
+  Filter passen. Neue Empfänger kommen nie dazu, auch nicht, wenn inzwischen
+  mehr Konten zum Filter passen; dafür braucht es eine neue Rundmail. Hat
+  ein Empfänger inzwischen die Einwilligung zurückgezogen oder keine
+  bestätigte E-Mail mehr (bei gesetzter Bedingung, außer er war einzeln
+  hinzugefügt), überspringt ihn der Server beim erneuten Versuch, sofern er
+  die Mail erneut bekäme, und meldet die Zahl. Verbindlich entscheidet das
+  `sendBroadcast` unter der Sperre (`excludeFromClaim`): auch eine Zeile,
+  die bei der Prüfung noch offen war und inzwischen `FAILED` ist, wird für
+  so ein Konto nicht beansprucht. Wer die Mail schon hat oder bei wem sie noch offen ist, bekommt
+  sie nicht noch einmal. Erst wenn nichts mehr offen ist, gibt es keinen
+  Senden-Knopf mehr, nur „Neue Rundmail“. Enter in einem Eingabefeld schickt
+  nie etwas ab, weder Testmail noch Versand.
+- **Gleicher Inhalt, neue Rundmail:** ging in den letzten 24 Stunden eine
+  Rundmail mit genau diesem Inhalt (gleicher `contentHash`) unter einer
+  anderen `broadcastId` raus (gezählt werden nur Mails `SENT` oder `PENDING`,
+  nicht fehlgeschlagene), lehnt der Server den Versand vor dem Code ab.
+  Die Seite sagt wann und an wie viele, gesendet wird erst nach „Trotzdem
+  noch einmal senden“ (`confirmDuplicate=1`). Das fängt etwa eine verlorene
+  Antwort ab, nach der die Mail neu eingetippt wurde. Gilt auch für einen
+  erneuten Versuch, bei dem noch keine Zeilen angelegt waren (erste Anfrage
+  ohne Antwort).
+- **Unklarer Ausgang:** gibt es Rundmail-Mails mit unklarem Ausgang (siehe
+  unten), zeigt `/rundmail` oben ihre Gesamtzahl, unabhängig von den 50
+  Einträgen unter „Bisherige Rundmails“ (auch im MCP-Tool `broadcasts` als
+  `unclearTotal`).
+
+### Sicherheitskonzept
+
+Wie bei der [Verwaltung](#sicherheitskonzept): nur `MANAGE_EMAILS` (sonst
+404), 2FA Pflicht, ein frischer TOTP-Code für jeden Versand, eigene
+Schreibrolle, eine Verbindung pro Transaktion, nicht über MCP. Dazu:
+
+1. **Empfänger nur als IDs:** das Formular schickt die Liste der User-IDs, die
+   erwartete Anzahl, die Filterwerte und welche Konten einzeln hinzugefügt
+   wurden. Der Server liest Adressen, Namen, Marketing-Einwilligung und
+   Bestätigung selbst aus der Datenbank. Passt die Anzahl nicht (Konto
+   gelöscht, unbekannte ID) oder erfüllt ein nicht einzeln hinzugefügtes
+   Konto „Nur mit Marketing-Einwilligung“ oder „Nur bestätigte E-Mail“
+   inzwischen nicht mehr, geht beim ersten Versand nichts raus und die Seite
+   lädt den aktuellen Stand (eine nach verlorener Antwort gesperrte Seite
+   wird wieder bearbeitbar, solange es noch keine Zeilen gibt). Beim
+   erneuten Versuch wird so ein Konto stattdessen übersprungen, wenn es die
+   Mail erneut bekommen würde (siehe „Erneut senden“); wer sie schon hat
+   oder bei wem sie offen ist, zählt weiter dort. Die Beschreibung der Auswahl im Protokoll (`metadata.audience`)
+   baut der Server aus den Filterwerten des Formulars (auf gültige Werte
+   geprüft) und der Zahl der entfernten und hinzugefügten Konten; ob der
+   Filter im Browser richtig angewendet wurde, prüft er nur für Einwilligung
+   und Bestätigung. Belastbar sind daher die Zahlen, die er selbst aus der
+   Datenbank zählt: `withoutMarketing` (ohne Marketing-Einwilligung) und
+   `withoutVerified` (ohne bestätigte E-Mail) in `metadata`. „Bisherige
+   Rundmails“ und die Rückfrage vor dem Versand zeigen „davon N ohne
+   Einwilligung“. Alle Prüfungen laufen vor dem Code: was daran scheitert,
+   verbraucht keinen.
+2. **Erst protokollieren, dann senden:** pro Empfänger entsteht vorab in einer
+   Transaktion eine Zeile in `email_logs` (`type = 'broadcast'`, Status
+   `PENDING`, `dedupeKey = broadcast:<broadcastId>:<userId>`, Admin, Betreff,
+   Auswahl und `contentHash` in `metadata`). Der `dedupeKey` ist auch der
+   Idempotency-Key bei Lettermint. Die App fasst diese Zeilen nie an (sie
+   versucht nur Zeilen erneut, die sie mit demselben `dedupeKey` selbst
+   verschickt).
+3. **Eine ID, ein Inhalt:** `contentHash` ist SHA-256 über Format, Betreff und
+   Inhalt. Kommt dieselbe `broadcastId` mit anderem Inhalt, wird abgelehnt.
+   Mit gleichem Inhalt ist es ein erneuter Versuch: es entstehen keine neuen
+   Zeilen (Empfänger ohne Zeile werden nicht beschickt und als „gehören
+   nicht zu dieser Rundmail“ gemeldet), Zeilen `FAILED` mit weniger als 3
+   Versuchen werden in
+   derselben Transaktion auf `PENDING` gesetzt (beansprucht) und mit
+   demselben Idempotency-Key noch einmal geschickt, alles andere wird
+   übersprungen. Eine Advisory-Sperre pro `broadcastId` hält zwei
+   gleichzeitige Versände auseinander.
+4. **Status pro Batch:** nach jeder Anfrage an Lettermint `SENT` mit
+   Message-ID oder `FAILED` mit kurzer Meldung. Lettermint nimmt Mails im
+   Batch der Reihe nach an: angenommene zählen als versendet, eine
+   abgelehnte Mail (etwa ungültige Adresse) wird `FAILED` und der Rest des
+   Batches geht gleich noch einmal raus (höchstens 10 Ablehnungen pro Batch).
+   Lässt sich nicht sagen, welche Mail abgelehnt wurde (422 ohne Index,
+   413), ist der Rest „Batch abgelehnt“ und das zählt als Versuch, damit es
+   sich nicht endlos wiederholt. Nach Fehlern, bei denen weitere Anfragen
+   sinnlos sind (Token, Rechte, Drosselung, eigene Fehler), wird der Batch
+   `FAILED` und der Rest der Rundmail „Nicht versucht“, beides ohne einen
+   Versuch zu zählen (ein falscher Token schöpft also keine Empfänger aus).
+   Ausnahme: Mails, die schon in einer Anfrage mit offenem Ausgang dabei
+   waren, bleiben unklar statt `FAILED` (siehe Punkt 5). Lässt sich der Status nicht speichern,
+   stoppt der Versand und eine Logzeile `BROADCAST STATUS NOT RECORDED` nennt
+   `broadcastId` und Message-IDs.
+5. **Unklarer Ausgang:** bei Zeitüberschreitung, Netzwerkfehler, Serverfehler
+   (5xx) oder einer unlesbaren Antwort kann Lettermint die Mails trotzdem
+   angenommen haben. Dann geht derselbe Batch mit denselben Keys bis zu
+   zweimal erneut raus (Lettermint liefert für schon angenommene Mails das
+   ursprüngliche Ergebnis). Meldet Lettermint dabei 409 für einzelne Keys
+   (nach einem 5xx bleibt ein Key 24 Stunden gesperrt), sind genau diese
+   unklar und der Rest dieses Batches geht raus; weitere Batches gehen dann
+   nicht mehr raus („Nicht versucht“), ebenso wenn Lettermint selbst einen
+   offenen Ausgang meldet. Bleibt der Ausgang offen, bleiben die
+   Zeilen `PENDING` mit „Unklar, ob angenommen: …“ in `error`, zählen als
+   „unklar“ (nicht als fehlgeschlagen) und der Rest der Rundmail ist „Nicht
+   versucht“. Das gilt auch, wenn nach einem offenen Ausgang eine spätere
+   Anfrage desselben Batches abgelehnt wird (etwa 429 oder 422 ohne Index):
+   Mails, die in der Anfrage mit offenem Ausgang dabei waren, bleiben unklar
+   und werden nie `FAILED`, die Rundmail bricht ab. Unklare Zeilen werden bewusst nie automatisch erneut gesendet:
+   bitte in Lettermint prüfen, ob die Mail raus ist. Unter `/mails` gelten
+   sie nicht als „Hängt“ (sie warten auf diese Prüfung, nicht auf den
+   Versand), Mails der App unverändert.
+6. **Protokoll:** `company_audit_logs` gilt pro Unternehmen und passt nicht
+   zu einer Rundmail. Das Protokoll sind die `email_logs`-Zeilen (auch unter
+   `/mails` mit Typ „Rundmail“ und in der Zeitleiste der Konten) und eine
+   Logzeile `[verwaltung]` mit Admin, `broadcastId`, Betreff und Zahlen.
+   `metadata` (Admin, Auswahl, Zählungen) hält immer den Stand des ersten
+   Versands: die Schreibrolle darf `metadata` bewusst nicht ändern. Schickt
+   ein anderer Admin Fehlgeschlagene erneut, steht das nur in der Logzeile
+   `[verwaltung]` dieses Versuchs, nicht in den Zeilen.
+
+Grenzen: der Inhalt der Mail wird nicht gespeichert, nur Betreff, Format,
+Auswahl und sein Fingerabdruck. Die Drosselung der Testmails liegt wie die
+der Codes im Speicher des Prozesses (eine Instanz). Der Versand läuft
+innerhalb der Anfrage, bei 5000 Empfängern also eine Weile; ein
+Proxy-Zeitlimit davor sollte großzügig sein. Endet der Versand
+ohne klare Antwort (5xx oder keine Antwort), bleibt die Seite stehen und sagt, dass der
+Versand noch laufen kann; „Bisherige Rundmails“ zeigt den Stand, ein
+erneuter Klick ist ein sicherer erneuter Versuch (Zeilen, die noch `PENDING`
+sind, bleiben dabei unangetastet; hängende erscheinen unter `/mails` als
+„Hängt“). Lehnt dagegen schon der Server die Anfrage ab (4xx, etwa 2FA
+abgelaufen, CSRF oder Anfrage zu groß), lief nichts, und der Entwurf bleibt
+bearbeitbar.
+
+Die Abfragen für Fortschritt, „Bisherige Rundmails“ und den gleichen Inhalt
+suchen in `email_logs` nach `metadata->>'broadcastId'` bzw.
+`metadata->>'contentHash'`. Ohne Index ist das ein Scan über die Tabelle,
+bei einer großen `email_logs` lohnen sich (in der Datenbank der App, das
+Dashboard legt keine Indizes an):
+
+```sql
+CREATE INDEX CONCURRENTLY email_logs_broadcast_id
+  ON email_logs ((metadata->>'broadcastId')) WHERE type = 'broadcast';
+CREATE INDEX CONCURRENTLY email_logs_broadcast_hash
+  ON email_logs ((metadata->>'contentHash')) WHERE type = 'broadcast';
+```
+
+### Einrichtung
+
+`LETTERMINT_API_TOKEN` (Projekt-Token), `BROADCAST_FROM` (z. B.
+`Konta <hallo@konta.at>`, Domain in Lettermint verifiziert) und optional
+`LETTERMINT_BROADCAST_ROUTE` (Slug der Broadcast-Route, Standard `broadcast`)
+und `BROADCAST_REPLY_TO`. Dazu `DATABASE_WRITE_URL`, `MANAGE_EMAILS` und
+`TWO_FACTOR_SECRET_KEY` wie für die Verwaltung und die Rechte auf
+`email_logs` oben.
+
+Das Formular geht als `multipart/form-data` an den Server. Mit 5000
+Empfängern und viel HTML kann es größer werden als die 512 KB, die
+`adapter-node` standardmäßig annimmt. Dann `BODY_SIZE_LIMIT=2M` setzen (gilt
+für alle Anfragen).
 
 ## Einrichtung
 
@@ -183,6 +407,7 @@ machen. Alles nur lesend.
 | `billing`           | wie `/abos`                                                                     |
 | `usage`             | wie `/nutzung`                                                                  |
 | `emails`            | wie `/mails`                                                                    |
+| `broadcasts`        | bisherige Rundmails aus `/rundmail` (nur lesend, Versand nie über MCP)          |
 | `activity`          | wie `/aktivitaet`                                                               |
 | `app_analytics`     | wie `/analytics`, dazu Tagesreihen für frei wählbare Ereignisse                 |
 | `website_analytics` | wie `/landingpage`                                                              |
