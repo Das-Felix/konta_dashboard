@@ -19,8 +19,9 @@ Internes Dashboard für Konta (siehe README). Liest die Datenbank der Konta-App
   `withWriteTransaction()` (eigene Rolle, eigene Verbindung pro Änderung,
   Audit-Eintrag in derselben Transaktion), jede Änderung mit frischem
   TOTP-Code. Neue Schreib-Operationen brauchen neue Spalten-Grants im README.
-  Nie über MCP anbieten. Freigeschaltete Abos (`status = 'ACTIVE'`,
-  `lastSyncSource = 'admin'`) zählen nie als zahlend: `payingSql()` /
+  Nie über MCP anbieten. Freigeschaltete Abos (`status = 'ACTIVE'` und
+  `lastSyncSource = 'admin'` oder kein `stripeSubscriptionId`, also auch
+  direkt in der Datenbank aktivierte) zählen nie als zahlend: `payingSql()` /
   `statusSql()` aus `queries/shared.js` verwenden.
 - **Rundmail** (`/rundmail`): gleicher Zugang wie `/verwaltung`, Versand über
   Lettermint (`src/lib/server/lettermint.js`). Schreiben nur `sendBroadcast()`
