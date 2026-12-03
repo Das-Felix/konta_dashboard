@@ -345,6 +345,35 @@ describe('rundmail: versand', () => {
 		expect(later).toMatchObject({ sent: 1 });
 	});
 
+	it('schließt Empfänger erst unter der Sperre aus (bei der Prüfung noch offen, jetzt fehlgeschlagen)', async () => {
+		await run({ recipients: recipients(3) });
+		// Bei der Prüfung lief u1 noch (PENDING), inzwischen hat der andere
+		// Versand die Zeile als fehlgeschlagen abgeschlossen. u0 hat die Mail, u2 ist unklar.
+		row(1).status = 'FAILED';
+		row(2).status = 'PENDING';
+		row(2).error = 'Unklar, ob angenommen: Lettermint 500';
+		const sendBatch = vi.fn(accept);
+		const result = await run({
+			sendBatch,
+			recipients: recipients(3),
+			excludeFromClaim: ['u1', 'u2', 'u0']
+		});
+		expect(sendBatch).not.toHaveBeenCalled();
+		expect(result).toMatchObject({ sent: 0, skipped: 1, alreadySent: 1, inProgress: 1 });
+		expect(row(1).status).toBe('FAILED');
+	});
+
+	it('neue Zeilen für ausgeschlossene Empfänger gibt es nie', async () => {
+		const sendBatch = vi.fn(accept);
+		const result = await run({ sendBatch, recipients: recipients(3), excludeFromClaim: ['u1'] });
+		expect(sendBatch.mock.calls.flat(2).map((message) => message.to[0])).toEqual([
+			'user0@example.at',
+			'user2@example.at'
+		]);
+		expect(result).toMatchObject({ sent: 2, skipped: 1 });
+		expect(db.rows.size).toBe(2);
+	});
+
 	it('versucht eine Zeile höchstens dreimal', async () => {
 		const reject = vi.fn(async () => {
 			throw lmError(422, 'Invalid recipient', {

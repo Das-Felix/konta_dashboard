@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
 	MAX_BODY_LENGTH,
 	SAMPLE_RECIPIENT,
+	canonicalPlaceholders,
 	encodePlaceholderValue,
+	hasPlaceholderInUrl,
 	escapeHtml,
 	fillPlaceholders,
 	hasPlaceholderInTag,
@@ -262,6 +264,61 @@ describe('rundmail: inhalt', () => {
 		expect(hasPlaceholderInTag(`<img//alt='>{{firstName}}'>`)).toBe(true);
 		// fehlender Wert: `>` beendet den Tag
 		expect(hasPlaceholderInTag(`<a href=>{{firstName}}</a>`)).toBe(false);
+	});
+
+	it('Text-Fassung beendet Kommentare wie der Browser', () => {
+		expect(htmlToText('<!--><p>Hallo</p><p>Welt</p>')).toBe('Hallo\n\nWelt');
+		expect(htmlToText('<!--->Hallo')).toBe('Hallo');
+		expect(htmlToText('<!-- x --!>Hallo<!-- y -->')).toBe('Hallo');
+		expect(htmlToText('<!--[if mso]>Outlook<![endif]--><p>Alle</p>')).toBe('Alle');
+	});
+
+	it('Textmodus: Platzhalter mit Leerraum oder Umbruch in den Klammern', () => {
+		const mail = renderBroadcast(
+			{
+				subject: 'Hi {{ firstName }}',
+				mode: 'text',
+				body: 'Hallo {{ firstName\n}}, mehr unter https://konta.at/x'
+			},
+			{ firstName: 'Anna', lastName: '', companyName: '' }
+		);
+		expect(mail.html).toContain('Hallo Anna, mehr unter <a href="https://konta.at/x"');
+		expect(mail.html).not.toContain('{{');
+		expect(mail.html).not.toContain('<br>');
+		expect(mail.html).toContain('<title>Hi Anna</title>');
+		expect(mail.text).toBe('Hallo Anna, mehr unter https://konta.at/x');
+		expect(canonicalPlaceholders('{{ firstName }} {{foo }} {{\tcompanyName}}')).toBe(
+			'{{firstName}} {{foo }} {{companyName}}'
+		);
+	});
+
+	it('Textmodus: Platzhalter in Adressen sind nicht erlaubt', () => {
+		for (const body of [
+			'Mehr: https://konta.at/{{ firstName }}/x',
+			'Mehr: https://konta.at{{companyName}}',
+			'Mehr: https://konta.at/?a={{firstName}}&b=1',
+			'Mehr: https://konta.at/#{{lastName}}.'
+		]) {
+			expect(hasPlaceholderInUrl(body)).toBe(true);
+			expect(validateContent({ subject: 'x', mode: 'text', body })).toEqual({
+				ok: false,
+				error:
+					'Platzhalter gehen nicht in Adressen (https://…). Lass zwischen Adresse und Platzhalter ein Leerzeichen.'
+			});
+		}
+		for (const body of [
+			'Hallo {{firstName}}, mehr: https://konta.at/x',
+			'https://konta.at/x {{firstName}}',
+			'{{firstName}}: https://konta.at/x'
+		]) {
+			expect(hasPlaceholderInUrl(body)).toBe(false);
+			expect(validateContent({ subject: 'x', mode: 'text', body }).ok).toBe(true);
+		}
+		// Im HTML-Modus regelt das die Prüfung der Tags (Links sind Attribute).
+		expect(
+			validateContent({ subject: 'x', mode: 'html', body: '<p>https://konta.at/{{firstName}}</p>' })
+				.ok
+		).toBe(true);
 	});
 
 	it('Kommentare enden wie im Browser', () => {

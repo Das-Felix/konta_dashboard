@@ -195,8 +195,14 @@ export const actions = {
 
 		/** @type {import('#lib/server/queries/broadcast.js').BroadcastRecipient[]} */
 		let recipients;
-		/** Beim erneuten Versuch übersprungen (Einwilligung oder Bestätigung fehlt jetzt). */
-		let skipped = 0;
+		/**
+		 * Empfänger, die Einwilligung oder bestätigte E-Mail inzwischen nicht
+		 * mehr haben. Beim erneuten Versuch schließt `sendBroadcast` sie unter
+		 * der Sperre aus (die Prüfung hier liest ohne Sperre).
+		 *
+		 * @type {string[]}
+		 */
+		let excluded = [];
 		try {
 			recipients = await getRecipientsByIds(ids);
 			if (recipients.length !== expectedCount) {
@@ -243,21 +249,18 @@ export const actions = {
 					return fail(409, { action: 'send', duplicate, error: duplicate.message });
 				}
 			}
+			excluded = violations.ids;
 			const fullPlan = planBroadcast(keys, progress.rows, { retry });
-			// Übersprungen wird nur, wer erneut beschickt würde. Wer die Mail
-			// schon hat oder bei wem sie offen ist, zählt weiter dort.
+			// Schätzung für „nichts zu senden“: übersprungen wird nur, wer erneut
+			// beschickt würde. Wer die Mail schon hat oder bei wem sie offen ist,
+			// zählt weiter dort. Verbindlich ist der Plan unter der Sperre.
 			const claimable = new Set(fullPlan.claim);
 			const blockedKeys = new Set(
 				violations.ids
 					.map((id) => broadcastDedupeKey(broadcastId, id))
 					.filter((key) => claimable.has(key))
 			);
-			if (blockedKeys.size > 0) {
-				recipients = recipients.filter(
-					(recipient) => !blockedKeys.has(broadcastDedupeKey(broadcastId, recipient.id))
-				);
-				skipped = blockedKeys.size;
-			}
+			const skipped = blockedKeys.size;
 			const plan = {
 				...fullPlan,
 				claim: fullPlan.claim.filter((key) => !blockedKeys.has(key))
@@ -315,9 +318,10 @@ export const actions = {
 				audience: describeFilter(filter, { removed: removedCount, added: added.size }),
 				actor: { id: manager.id, email: manager.email },
 				config,
-				sendBatch: (messages) => client.sendBatch(messages)
+				sendBatch: (messages) => client.sendBatch(messages),
+				excludeFromClaim: excluded
 			});
-			return { action: 'send', broadcastId, result: { ...result, skipped } };
+			return { action: 'send', broadcastId, result };
 		} catch (err) {
 			if (err instanceof ManageError) return fail(409, { action: 'send', error: err.message });
 			console.error('[verwaltung] broadcast failed', { broadcastId, admin: manager.email }, err);

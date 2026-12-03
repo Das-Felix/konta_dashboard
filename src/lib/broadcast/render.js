@@ -176,6 +176,38 @@ export function linkify(text) {
 }
 
 /**
+ * Bekannte Platzhalter in der Schreibweise `{{key}}`, ohne Leerraum oder
+ * Zeilenumbruch in den Klammern. Nötig, bevor aus der Vorlage HTML entsteht:
+ * sonst schnitte die Linkerkennung `{{ firstName }}` auseinander oder ein
+ * Umbruch darin würde zu `<br>`.
+ *
+ * @param {string} template
+ * @returns {string}
+ */
+export function canonicalPlaceholders(template) {
+	return template.replace(PLACEHOLDER_PATTERN, (match, key) =>
+		PLACEHOLDERS.some((entry) => entry.key === key) ? `{{${key}}}` : match
+	);
+}
+
+/**
+ * Steht im Textmodus ein Platzhalter in einer Adresse, die verlinkt würde
+ * (`https://konta.at/{{firstName}}`)? Dort könnte ein Name Host, Abfrage
+ * oder Anker der Adresse ändern. Wie im HTML-Modus gehören Platzhalter nur
+ * in den Text.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function hasPlaceholderInUrl(text) {
+	for (const match of canonicalPlaceholders(text).matchAll(URL_PATTERN)) {
+		if (HAS_PLACEHOLDER_IN_URL.test(trimUrl(match[0]))) return true;
+	}
+	return false;
+}
+const HAS_PLACEHOLDER_IN_URL = /\{\{[A-Za-z_]+\}\}/;
+
+/**
  * Einfaches, mailtaugliches HTML-Gerüst.
  *
  * @param {string} inner
@@ -421,8 +453,8 @@ export function htmlToText(html) {
 		if (open > index) parts.push(decodeEntities(html.slice(index, open)));
 
 		if (html.startsWith('<!--', open)) {
-			const end = html.indexOf('-->', open + 4);
-			index = end === -1 ? length : end + 3;
+			// Wie der Browser und die Prüfung der Platzhalter (`commentEnd`).
+			index = commentEnd(html, open);
 			continue;
 		}
 		TAG_NAME.lastIndex = open + 1;
@@ -525,7 +557,10 @@ export function renderPrepared({ content, textTemplate, wrap }, vars) {
 		const text = fillPlaceholders(content.body, vars).replace(/\r\n?/g, '\n').trim();
 		// HTML aus der Vorlage, erst dann die Werte (kodiert) einsetzen: Namen
 		// werden so nie zu Links und können kein Markup bilden.
-		const template = textToHtml(content.body.replace(/\r\n?/g, '\n').trim(), content.subject);
+		const template = textToHtml(
+			canonicalPlaceholders(content.body.replace(/\r\n?/g, '\n')).trim(),
+			canonicalPlaceholders(content.subject)
+		);
 		return { subject, text, html: fillPlaceholders(template, vars, encodePlaceholderValue) };
 	}
 	const filled = fillPlaceholders(content.body, vars, encodePlaceholderValue);
@@ -701,6 +736,13 @@ export function validateContent(input) {
 	const unknown = unknownPlaceholders(`${subject}\n${body}`);
 	if (unknown.length > 0) {
 		return { ok: false, error: `Unbekannter Platzhalter: ${unknown.join(', ')}` };
+	}
+	if (mode === 'text' && hasPlaceholderInUrl(body)) {
+		return {
+			ok: false,
+			error:
+				'Platzhalter gehen nicht in Adressen (https://…). Lass zwischen Adresse und Platzhalter ein Leerzeichen.'
+		};
 	}
 	if (mode === 'html' && hasPlaceholderInTag(body)) {
 		return {

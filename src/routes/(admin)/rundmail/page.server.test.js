@@ -173,11 +173,10 @@ describe('rundmail: aktion senden', () => {
 			]
 		});
 		const result = await send();
-		expect(result).toMatchObject({ action: 'send', result: { skipped: 1 } });
+		expect(result).toMatchObject({ action: 'send' });
 		expect(sendBroadcast).toHaveBeenCalledTimes(1);
-		expect(
-			sendBroadcast.mock.calls[0][0].recipients.map((/** @type {{ id: string }} */ r) => r.id)
-		).toEqual(['u2']);
+		// Ausgeschlossen wird verbindlich unter der Sperre in sendBroadcast.
+		expect(sendBroadcast.mock.calls[0][0].excludeFromClaim).toEqual(['u1']);
 	});
 
 	it('erneuter Versuch nur mit Übersprungenen: nichts zu senden, mit Grund', async () => {
@@ -241,12 +240,13 @@ describe('rundmail: aktion senden', () => {
 			]
 		});
 		const result = await send({ ids: 'u1,u2,u3', expectedCount: '3' });
-		expect(result).toMatchObject({ action: 'send', result: { skipped: 0 } });
-		// Wer die Mail hat oder bei wem sie offen ist, bleibt dabei (zählt als
-		// „hatten die Mail schon“ bzw. „offen“), wird aber nicht erneut beschickt.
+		expect(result).toMatchObject({ action: 'send' });
+		// Alle bleiben in der Liste (für alreadySent und inProgress), die
+		// beiden ohne Einwilligung sind nur vom Beanspruchen ausgeschlossen.
 		expect(
 			sendBroadcast.mock.calls[0][0].recipients.map((/** @type {{ id: string }} */ r) => r.id)
 		).toEqual(['u1', 'u2', 'u3']);
+		expect(sendBroadcast.mock.calls[0][0].excludeFromClaim).toEqual(['u1', 'u2']);
 	});
 
 	it('offene Mails von Übersprungenen bleiben offen, die Rundmail ist nicht fertig', async () => {

@@ -356,6 +356,8 @@ export function revokePlan({ companyId, expected, actor }) {
  * @property {number} alreadySent schon früher verschickt, übersprungen
  * @property {number} inProgress läuft noch oder unklar, übersprungen
  * @property {number} exhausted fehlgeschlagen ohne Versuche übrig, übersprungen
+ * @property {number} skipped wären (erneut) beschickt worden, sind aber ausgeschlossen
+ *   (`excludeFromClaim`: Einwilligung oder bestätigte E-Mail fehlt inzwischen)
  * @property {number} unrecorded versendet oder versucht, Status aber nicht gespeichert
  * @property {string | null} error erster Fehler, für die Anzeige
  */
@@ -735,11 +737,12 @@ function recordOutcomes(outcomes) {
  *   contentHash: string,
  *   recipients: BroadcastRecipient[],
  *   metadata: Record<string, unknown>,
- *   maxAttempts: number
+ *   maxAttempts: number,
+ *   exclude: Set<string>
  * }} params
- * @returns {Promise<{ items: BroadcastItem[], plan: import('#lib/server/broadcast.js').BroadcastPlan }>}
+ * @returns {Promise<{ items: BroadcastItem[], plan: import('#lib/server/broadcast.js').BroadcastPlan, skipped: number }>}
  */
-function claimRows({ broadcastId, contentHash, recipients, metadata, maxAttempts }) {
+function claimRows({ broadcastId, contentHash, recipients, metadata, maxAttempts, exclude }) {
 	const byKey = new Map(
 		recipients.map((recipient) => [broadcastDedupeKey(broadcastId, recipient.id), recipient])
 	);
@@ -764,7 +767,7 @@ function claimRows({ broadcastId, contentHash, recipients, metadata, maxAttempts
 			FROM email_logs WHERE "dedupeKey" = ANY($1::text[])`,
 			[keys]
 		);
-		const plan = planBroadcast(
+		const fullPlan = planBroadcast(
 			keys,
 			existing.rows.map((row) => ({
 				dedupeKey: String(row.dedupeKey),
@@ -775,6 +778,19 @@ function claimRows({ broadcastId, contentHash, recipients, metadata, maxAttempts
 			// neuen Empfänger, nur fehlgeschlagene noch einmal.
 			{ retry: hashes.rows.length > 0, maxAttempts }
 		);
+		// Ausgeschlossene erst nach dem Plan unter der Sperre entfernen: wer
+		// jetzt fehlgeschlagen ist (auch wenn die Zeile bei der Prüfung noch
+		// lief), wird nicht beschickt. Wer die Mail hat oder bei wem sie offen
+		// ist, zählt weiter dort.
+		const excluded = (/** @type {string} */ key) =>
+			exclude.has(/** @type {BroadcastRecipient} */ (byKey.get(key)).id);
+		const plan = {
+			...fullPlan,
+			insert: fullPlan.insert.filter((key) => !excluded(key)),
+			claim: fullPlan.claim.filter((key) => !excluded(key))
+		};
+		const skipped =
+			fullPlan.insert.length - plan.insert.length + (fullPlan.claim.length - plan.claim.length);
 
 		/** @type {BroadcastItem[]} */
 		const items = [];
@@ -840,7 +856,7 @@ function claimRows({ broadcastId, contentHash, recipients, metadata, maxAttempts
 		// Reihenfolge wie die Empfängerliste.
 		const order = new Map(keys.map((key, index) => [key, index]));
 		items.sort((a, b) => (order.get(a.dedupeKey) ?? 0) - (order.get(b.dedupeKey) ?? 0));
-		return { items, plan };
+		return { items, plan, skipped };
 	});
 }
 
@@ -855,6 +871,9 @@ function claimRows({ broadcastId, contentHash, recipients, metadata, maxAttempts
  *    `PENDING` werden übersprungen: wer die Mail hat oder bei wem es unklar
  *    ist, bekommt sie nicht noch einmal. Hat die Rundmail schon Zeilen mit
  *    anderem Inhalt (`metadata.contentHash`), wird nichts geschrieben.
+ *    User-IDs in `excludeFromClaim` (Einwilligung oder Bestätigung fehlt
+ *    inzwischen) werden nach dem Plan unter der Sperre weder angelegt noch
+ *    beansprucht und als `skipped` gezählt.
  * 2. Versand in Batches (`sendChunk`), erst dort wird pro Batch gerendert
  *    (nie alle Mails auf einmal im Speicher). Der `dedupeKey` ist der
  *    Idempotency-Key bei Lettermint, auch beim erneuten Versuch.
@@ -871,6 +890,7 @@ function claimRows({ broadcastId, contentHash, recipients, metadata, maxAttempts
  *   actor: Actor,
  *   config: import('#lib/server/broadcast.js').BroadcastConfig,
  *   sendBatch: (messages: import('#lib/server/lettermint.js').LettermintMessage[]) => Promise<import('#lib/server/lettermint.js').SendResult[]>,
+ *   excludeFromClaim?: Iterable<string>,
  *   chunkSize?: number,
  *   maxAttempts?: number,
  *   sleep?: (ms: number) => Promise<void>,
@@ -886,6 +906,7 @@ export async function sendBroadcast({
 	actor,
 	config,
 	sendBatch,
+	excludeFromClaim = [],
 	chunkSize = BROADCAST_CHUNK_SIZE,
 	maxAttempts = MAX_BROADCAST_ATTEMPTS,
 	sleep,
@@ -908,12 +929,13 @@ export async function sendBroadcast({
 		source: 'konta-admin'
 	};
 
-	const { items, plan } = await claimRows({
+	const { items, plan, skipped } = await claimRows({
 		broadcastId,
 		contentHash,
 		recipients,
 		metadata,
-		maxAttempts
+		maxAttempts,
+		exclude: new Set(excludeFromClaim)
 	});
 
 	/** @type {BroadcastResult} */
@@ -928,6 +950,7 @@ export async function sendBroadcast({
 		alreadySent: plan.alreadySent,
 		inProgress: plan.inProgress,
 		exhausted: plan.exhausted,
+		skipped,
 		unrecorded: 0,
 		error: null
 	};
