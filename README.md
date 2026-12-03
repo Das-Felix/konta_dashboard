@@ -156,9 +156,19 @@ die nicht mehr im Test sind.
   HTML-Fassung, im HTML-Modus eine Text-Fassung (`src/lib/broadcast/render.js`,
   dieselben Funktionen für Vorschau und Versand). Namen werden in HTML immer
   escapt. Im HTML-Modus sind Platzhalter nur im Text erlaubt, nicht in Tags,
-  Attributen, Kommentaren, `<style>` oder `<script>`; die Prüfung liest Tags
-  wie der HTML-Tokenizer des Browsers (Werte mit und ohne Anführungszeichen)
-  und lehnt im Zweifel ab.
+  Attributen, Kommentaren, `<style>`, `<script>`, `<title>` und ähnlichen
+  Elementen und nicht nach `<svg>`, `<math>` oder `<![CDATA[`. Diese Prüfung
+  (`hasPlaceholderInTag`) folgt dem HTML-Tokenizer des Browsers, soweit es
+  dafür nötig ist, und lehnt im Zweifel ab; eine Garantie ist sie nicht.
+  Deshalb gibt es eine zweite Schicht: eingesetzte Werte werden in HTML
+  vollständig kodiert (`encodePlaceholderValue`: alles außer Buchstaben und
+  Ziffern, also auch Leerraum, `=`, Anführungszeichen, Backtick und
+  Satzzeichen, als numerische Zeichenreferenz; Umlaute bleiben lesbar). Ein
+  Name kann damit auch in einem Attribut ohne Anführungszeichen kein
+  weiteres Attribut und kein Markup bilden. Im Textmodus entsteht das HTML
+  aus der Vorlage, die Werte kommen kodiert dazu und werden nie zu Links.
+  Bedingte Kommentare für Outlook (`<!--[if mso]>…<![endif]-->`) gehen,
+  solange kein Platzhalter darin steht.
 - **Vorschau** für einen gewählten Empfänger, HTML in einem vollständig
   abgeschotteten `<iframe sandbox="">` (keine Skripte, kein Same-Origin).
 - **Testmail an mich:** geht nur an die eigene Adresse, mit `[Test]` im
@@ -181,8 +191,8 @@ die nicht mehr im Test sind.
   mehr Konten zum Filter passen; dafür braucht es eine neue Rundmail. Hat
   ein Empfänger inzwischen die Einwilligung zurückgezogen oder keine
   bestätigte E-Mail mehr (bei gesetzter Bedingung, außer er war einzeln
-  hinzugefügt), überspringt ihn der Server beim erneuten Versuch und meldet
-  die Zahl. Wer die Mail schon hat oder bei wem sie noch offen ist, bekommt
+  hinzugefügt), überspringt ihn der Server beim erneuten Versuch, sofern er
+  die Mail erneut bekäme, und meldet die Zahl. Wer die Mail schon hat oder bei wem sie noch offen ist, bekommt
   sie nicht noch einmal. Erst wenn nichts mehr offen ist, gibt es keinen
   Senden-Knopf mehr, nur „Neue Rundmail“. Enter in einem Eingabefeld schickt
   nie etwas ab, weder Testmail noch Versand.
@@ -212,8 +222,12 @@ Schreibrolle, eine Verbindung pro Transaktion, nicht über MCP. Dazu:
    Bestätigung selbst aus der Datenbank. Passt die Anzahl nicht (Konto
    gelöscht, unbekannte ID) oder erfüllt ein nicht einzeln hinzugefügtes
    Konto „Nur mit Marketing-Einwilligung“ oder „Nur bestätigte E-Mail“
-   inzwischen nicht mehr, geht nichts raus und die Seite lädt den aktuellen
-   Stand. Die Beschreibung der Auswahl im Protokoll (`metadata.audience`)
+   inzwischen nicht mehr, geht beim ersten Versand nichts raus und die Seite
+   lädt den aktuellen Stand (eine nach verlorener Antwort gesperrte Seite
+   wird wieder bearbeitbar, solange es noch keine Zeilen gibt). Beim
+   erneuten Versuch wird so ein Konto stattdessen übersprungen, wenn es die
+   Mail erneut bekommen würde (siehe „Erneut senden“); wer sie schon hat
+   oder bei wem sie offen ist, zählt weiter dort. Die Beschreibung der Auswahl im Protokoll (`metadata.audience`)
    baut der Server aus den Filterwerten des Formulars (auf gültige Werte
    geprüft) und der Zahl der entfernten und hinzugefügten Konten; ob der
    Filter im Browser richtig angewendet wurde, prüft er nur für Einwilligung
@@ -250,7 +264,9 @@ Schreibrolle, eine Verbindung pro Transaktion, nicht über MCP. Dazu:
    sich nicht endlos wiederholt. Nach Fehlern, bei denen weitere Anfragen
    sinnlos sind (Token, Rechte, Drosselung, eigene Fehler), wird der Batch
    `FAILED` und der Rest der Rundmail „Nicht versucht“, beides ohne einen
-   Versuch zu zählen (ein falscher Token schöpft also keine Empfänger aus). Lässt sich der Status nicht speichern,
+   Versuch zu zählen (ein falscher Token schöpft also keine Empfänger aus).
+   Ausnahme: Mails, die schon in einer Anfrage mit offenem Ausgang dabei
+   waren, bleiben unklar statt `FAILED` (siehe Punkt 5). Lässt sich der Status nicht speichern,
    stoppt der Versand und eine Logzeile `BROADCAST STATUS NOT RECORDED` nennt
    `broadcastId` und Message-IDs.
 5. **Unklarer Ausgang:** bei Zeitüberschreitung, Netzwerkfehler, Serverfehler

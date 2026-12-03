@@ -369,6 +369,15 @@
 					if (failure?.nothingToSend && phase !== 'draft' && submittedId === broadcastId) {
 						phase = phaseAfter({ inProgress: Number(failure.inProgress ?? 0) });
 					}
+					// Gesperrt nach einer verlorenen Antwort, aber laut Server gibt es
+					// noch keine Zeilen und die Auswahl passt nicht mehr: zurück in den
+					// Entwurf (Inhalt und ID bleiben), damit die Auswahl anpassbar ist.
+					if (failure?.started === false && phase !== 'draft' && submittedId === broadcastId) {
+						phase = 'draft';
+						sentContent = null;
+						sentIds = null;
+						sentAddedIds = null;
+					}
 					if (failure?.duplicate) {
 						// Der Hinweis mit Bestätigung steht beim Senden.
 						sendNotice = null;

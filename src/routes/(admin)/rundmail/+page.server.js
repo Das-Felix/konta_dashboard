@@ -216,15 +216,11 @@ export const actions = {
 
 			// Der Filter lief im Browser auf dem Stand beim Laden der Seite.
 			// Einwilligung und Bestätigung zählen aber jetzt. Beim ersten Versand
-			// geht dann nichts raus (die Seite zeigt den neuen Stand). Beim
-			// erneuten Versuch stehen die Empfänger fest: wer nicht mehr passt,
-			// wird übersprungen und bekommt die Mail sicher nicht.
+			// geht dann nichts raus (die Seite zeigt den neuen Stand und wird
+			// wieder bearbeitbar). Beim erneuten Versuch stehen die Empfänger
+			// fest: wer nicht mehr passt, wird nicht erneut beschickt.
 			const violations = conditionViolations(recipients, filter, added);
-			if (retry && violations.total > 0) {
-				const blocked = new Set(violations.ids);
-				recipients = recipients.filter((recipient) => !blocked.has(recipient.id));
-				skipped = violations.total;
-			} else if (violations.total > 0) {
+			if (!retry && violations.total > 0) {
 				/** @type {string[]} */
 				const reasons = [];
 				if (violations.marketing > 0)
@@ -232,6 +228,9 @@ export const actions = {
 				if (violations.verified > 0) reasons.push(`${violations.verified} ohne bestätigte E-Mail`);
 				return fail(409, {
 					action: 'send',
+					// Noch keine Zeilen für diese Rundmail: die Seite darf wieder in
+					// den Entwurf, auch wenn sie nach einer verlorenen Antwort gesperrt war.
+					started: false,
 					error: `${violations.total} ${violations.total === 1 ? 'Konto passt' : 'Konten passen'} nicht mehr zu den Bedingungen (${reasons.join(', ')}). Die Seite zeigt jetzt den aktuellen Stand, bitte prüf die Auswahl. Es wurde nichts verschickt.`
 				});
 			}
@@ -244,11 +243,25 @@ export const actions = {
 					return fail(409, { action: 'send', duplicate, error: duplicate.message });
 				}
 			}
-			const plan = planBroadcast(
-				recipients.map((recipient) => broadcastDedupeKey(broadcastId, recipient.id)),
-				progress.rows,
-				{ retry }
+			const fullPlan = planBroadcast(keys, progress.rows, { retry });
+			// Übersprungen wird nur, wer erneut beschickt würde. Wer die Mail
+			// schon hat oder bei wem sie offen ist, zählt weiter dort.
+			const claimable = new Set(fullPlan.claim);
+			const blockedKeys = new Set(
+				violations.ids
+					.map((id) => broadcastDedupeKey(broadcastId, id))
+					.filter((key) => claimable.has(key))
 			);
+			if (blockedKeys.size > 0) {
+				recipients = recipients.filter(
+					(recipient) => !blockedKeys.has(broadcastDedupeKey(broadcastId, recipient.id))
+				);
+				skipped = blockedKeys.size;
+			}
+			const plan = {
+				...fullPlan,
+				claim: fullPlan.claim.filter((key) => !blockedKeys.has(key))
+			};
 			if (plan.insert.length === 0 && plan.claim.length === 0) {
 				/** @type {string[]} */
 				const parts = [];

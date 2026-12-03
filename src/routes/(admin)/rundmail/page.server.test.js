@@ -215,6 +215,63 @@ describe('rundmail: aktion senden', () => {
 		const result = await send();
 		expect(result.status).toBe(409);
 		expect(result.data.error).toContain('ohne Marketing-Einwilligung');
+		expect(result.data.started).toBe(false);
 		expect(sendBroadcast).not.toHaveBeenCalled();
+	});
+
+	it('überspringt nur, wer erneut beschickt würde', async () => {
+		const { broadcastContentHash, broadcastDedupeKey } = await import('#lib/server/broadcast.js');
+		queries.getRecipientsByIds.mockResolvedValue([
+			{ id: 'u1', email: 'a@x.at', marketing: false, verified: true },
+			{ id: 'u2', email: 'b@x.at', marketing: false, verified: true },
+			{ id: 'u3', email: 'c@x.at', marketing: true, verified: true }
+		]);
+		queries.getBroadcastProgress.mockResolvedValue({
+			hashes: [
+				broadcastContentHash({
+					subject: 'Neu bei Konta',
+					mode: 'text',
+					body: 'Hallo {{firstName}}'
+				})
+			],
+			rows: [
+				{ dedupeKey: broadcastDedupeKey(BROADCAST_ID, 'u1'), status: 'SENT', attempts: 1 },
+				{ dedupeKey: broadcastDedupeKey(BROADCAST_ID, 'u2'), status: 'PENDING', attempts: 1 },
+				{ dedupeKey: broadcastDedupeKey(BROADCAST_ID, 'u3'), status: 'FAILED', attempts: 1 }
+			]
+		});
+		const result = await send({ ids: 'u1,u2,u3', expectedCount: '3' });
+		expect(result).toMatchObject({ action: 'send', result: { skipped: 0 } });
+		// Wer die Mail hat oder bei wem sie offen ist, bleibt dabei (zählt als
+		// „hatten die Mail schon“ bzw. „offen“), wird aber nicht erneut beschickt.
+		expect(
+			sendBroadcast.mock.calls[0][0].recipients.map((/** @type {{ id: string }} */ r) => r.id)
+		).toEqual(['u1', 'u2', 'u3']);
+	});
+
+	it('offene Mails von Übersprungenen bleiben offen, die Rundmail ist nicht fertig', async () => {
+		const { broadcastContentHash, broadcastDedupeKey } = await import('#lib/server/broadcast.js');
+		queries.getRecipientsByIds.mockResolvedValue([
+			{ id: 'u1', email: 'a@x.at', marketing: false, verified: true },
+			{ id: 'u2', email: 'b@x.at', marketing: true, verified: true }
+		]);
+		queries.getBroadcastProgress.mockResolvedValue({
+			hashes: [
+				broadcastContentHash({
+					subject: 'Neu bei Konta',
+					mode: 'text',
+					body: 'Hallo {{firstName}}'
+				})
+			],
+			rows: [
+				{ dedupeKey: broadcastDedupeKey(BROADCAST_ID, 'u1'), status: 'PENDING', attempts: 1 },
+				{ dedupeKey: broadcastDedupeKey(BROADCAST_ID, 'u2'), status: 'SENT', attempts: 1 }
+			]
+		});
+		const result = await send();
+		expect(result.status).toBe(409);
+		expect(result.data).toMatchObject({ nothingToSend: true, inProgress: 1 });
+		expect(result.data.error).not.toContain('Einwilligung');
+		expect(result.data.error).toContain('1 hatten die Mail schon');
 	});
 });

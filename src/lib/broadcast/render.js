@@ -65,6 +65,30 @@ export function escapeHtml(value) {
 		.replace(/'/g, '&#39;');
 }
 
+const PLAIN_ASCII = /^[A-Za-z0-9]$/;
+const LETTER_OR_DIGIT = /^[\p{L}\p{N}\p{M}]$/u;
+
+/**
+ * Wert eines Platzhalters für HTML. Strenger als `escapeHtml`: alles außer
+ * Buchstaben und Ziffern (auch Umlaute und andere Schriften bleiben lesbar)
+ * wird zur numerischen Zeichenreferenz, also auch Leerraum, `=`, Backtick
+ * und alle Satzzeichen. Im Text sieht das gleich aus, in einem Attribut
+ * (auch ohne Anführungszeichen) bleibt der Wert ein einziger Wert. Zweite
+ * Schutzschicht neben `hasPlaceholderInTag`.
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+export function encodePlaceholderValue(value) {
+	let out = '';
+	for (const char of value) {
+		const code = /** @type {number} */ (char.codePointAt(0));
+		if (code < 128 ? PLAIN_ASCII.test(char) : LETTER_OR_DIGIT.test(char)) out += char;
+		else out += `&#${code};`;
+	}
+	return out;
+}
+
 /**
  * Platzhalter im Text, die wir nicht kennen (Tippfehler).
  *
@@ -499,9 +523,12 @@ export function renderPrepared({ content, textTemplate, wrap }, vars) {
 	const subject = fillPlaceholders(content.subject, vars).replace(/\s+/g, ' ').trim();
 	if (content.mode === 'text' || textTemplate === null) {
 		const text = fillPlaceholders(content.body, vars).replace(/\r\n?/g, '\n').trim();
-		return { subject, text, html: textToHtml(text, subject) };
+		// HTML aus der Vorlage, erst dann die Werte (kodiert) einsetzen: Namen
+		// werden so nie zu Links und können kein Markup bilden.
+		const template = textToHtml(content.body.replace(/\r\n?/g, '\n').trim(), content.subject);
+		return { subject, text, html: fillPlaceholders(template, vars, encodePlaceholderValue) };
 	}
-	const filled = fillPlaceholders(content.body, vars, escapeHtml);
+	const filled = fillPlaceholders(content.body, vars, encodePlaceholderValue);
 	return {
 		subject,
 		html: wrap ? wrapDocument(filled, subject) : filled,
@@ -522,34 +549,74 @@ export function renderBroadcast(content, vars) {
 }
 
 const HAS_PLACEHOLDER = /\{\{\s*[A-Za-z_]+\s*\}\}/;
-/** Inhalt dieser Elemente ist kein Text der Mail. */
+/**
+ * Elemente, deren Inhalt der Browser nicht als Markup liest (RAWTEXT,
+ * RCDATA, Skript): bis zum passenden End-Tag ist alles Inhalt, auch ein
+ * `<` oder Anführungszeichen. Dort ist kein Platzhalter erlaubt.
+ */
 const RAW_ELEMENTS = new Map(
-	['style', 'script'].map((name) => [name, new RegExp(`</${name}(?=[\\t\\n\\f\\r />])`, 'gi')])
+	['style', 'script', 'title', 'textarea', 'xmp', 'iframe', 'noembed', 'noframes'].map((name) => [
+		name,
+		new RegExp(`</${name}(?=[\\t\\n\\f\\r />])`, 'gi')
+	])
 );
+/**
+ * Ab diesen Elementen liest der Browser anders oder abhängig von
+ * Einstellungen (`plaintext` bis zum Ende, `noscript` mit oder ohne Skripte,
+ * SVG und MathML mit CDATA): ab hier ist vorsichtshalber kein Platzhalter
+ * mehr erlaubt.
+ */
+const UNTIL_END = new Set(['plaintext', 'noscript', 'svg', 'math']);
+
+/**
+ * Ende eines Kommentars ab `<!--` wie im HTML-Tokenizer: `<!-->` und
+ * `<!--->` enden sofort, sonst beim ersten `-->` oder `--!>`. Gibt den Index
+ * nach dem Kommentar zurück (Länge, wenn er nicht endet).
+ *
+ * @param {string} html
+ * @param {number} open Index von `<!--`
+ * @returns {number}
+ */
+function commentEnd(html, open) {
+	const start = open + 4;
+	if (html[start] === '>') return start + 1;
+	if (html[start] === '-' && html[start + 1] === '>') return start + 2;
+	const dash = html.indexOf('-->', start);
+	const bang = html.indexOf('--!>', start);
+	if (dash === -1 && bang === -1) return html.length;
+	if (bang === -1 || (dash !== -1 && dash < bang)) return dash + 3;
+	return bang + 4;
+}
 
 /**
  * Stehen Platzhalter irgendwo außerhalb des Textes: in Tags oder Attributen
- * (`<a href="{{companyName}}">`), in `<style>`, `<script>` oder Kommentaren?
- * Dort würden sie nur als Text escapt, das ergibt kaputte Links oder Code.
- * Platzhalter gehören im HTML in den Text. Derselbe Scanner wie
- * `htmlToText`: Anführungszeichen in Attributen zählen, lineare Laufzeit.
+ * (`<a href="{{companyName}}">`), in `<style>`, `<script>`, Kommentaren und
+ * ähnlichem? Dort würden sie nur als Text escapt, das ergibt kaputte Links
+ * oder Code. Platzhalter gehören im HTML in den Text. Der Scanner folgt dem
+ * HTML-Tokenizer so weit, wie es dafür nötig ist (Tags mit Attributen,
+ * Kommentare, Elemente mit Rohtext), und lehnt im Zweifel ab; lineare
+ * Laufzeit. Eine Garantie ist das nicht: die zweite Schutzschicht ist
+ * `encodePlaceholderValue`.
  *
  * @param {string} html
  * @returns {boolean}
  */
 export function hasPlaceholderInTag(html) {
 	const length = html.length;
+	/** Alles ab `from` muss frei von Platzhaltern sein. */
+	const restHasPlaceholder = (/** @type {number} */ from) => HAS_PLACEHOLDER.test(html.slice(from));
 	let index = 0;
 	while (index < length) {
 		const open = html.indexOf('<', index);
 		if (open === -1) return false;
 		if (html.startsWith('<!--', open)) {
-			const end = html.indexOf('-->', open + 4);
-			const comment = html.slice(open, end === -1 ? length : end + 3);
-			if (HAS_PLACEHOLDER.test(comment)) return true;
-			index = end === -1 ? length : end + 3;
+			const end = commentEnd(html, open);
+			if (HAS_PLACEHOLDER.test(html.slice(open, end))) return true;
+			index = end;
 			continue;
 		}
+		// CDATA zählt in SVG und MathML anders als im übrigen HTML.
+		if (html.startsWith('<![CDATA[', open)) return restHasPlaceholder(open);
 		TAG_NAME.lastIndex = open + 1;
 		const name = TAG_NAME.exec(html);
 		if (!name) {
@@ -569,15 +636,18 @@ export function hasPlaceholderInTag(html) {
 		if (HAS_PLACEHOLDER.test(html.slice(open, end === -1 ? length : end + 1))) return true;
 		if (end === -1) return false;
 		index = end + 1;
+		if (name[0][0] === '/') continue;
 
-		const pattern = name[0][0] === '/' ? undefined : RAW_ELEMENTS.get(name[1].toLowerCase());
+		const tag = name[1].toLowerCase();
+		if (UNTIL_END.has(tag)) return restHasPlaceholder(index);
+		const pattern = RAW_ELEMENTS.get(tag);
 		if (pattern) {
 			pattern.lastIndex = index;
 			const close = pattern.exec(html);
 			let contentEnd = close ? close.index : length;
 			// `<!--` in einem Skript kann dessen Ende verschieben (escaped
 			// Script-Zustände). Dann zählt vorsichtshalber der ganze Rest.
-			if (name[1].toLowerCase() === 'script' && html.slice(index, contentEnd).includes('<!--')) {
+			if (tag === 'script' && html.slice(index, contentEnd).includes('<!--')) {
 				contentEnd = length;
 			}
 			if (HAS_PLACEHOLDER.test(html.slice(index, contentEnd))) return true;
@@ -636,7 +706,7 @@ export function validateContent(input) {
 		return {
 			ok: false,
 			error:
-				'Platzhalter gehen im HTML nur im Text, nicht in Tags, Attributen (etwa in einem Link), Kommentaren, <style> oder <script>.'
+				'Platzhalter gehen im HTML nur im Text, nicht in Tags, Attributen (etwa in einem Link), Kommentaren, <style>, <script>, <title> oder ähnlichen Elementen und nicht nach <svg> oder <math>.'
 		};
 	}
 	return { ok: true, content: { subject, mode, body } };

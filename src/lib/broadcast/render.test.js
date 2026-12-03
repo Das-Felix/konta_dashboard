@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	MAX_BODY_LENGTH,
 	SAMPLE_RECIPIENT,
+	encodePlaceholderValue,
 	escapeHtml,
 	fillPlaceholders,
 	hasPlaceholderInTag,
@@ -43,8 +44,8 @@ describe('rundmail: inhalt', () => {
 			EVIL
 		);
 		expect(mail.html).not.toContain('<script>');
-		expect(mail.html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
-		expect(mail.html).toContain('O&#39;Brien &amp; &quot;Co&quot;');
+		expect(mail.html).toContain('&#60;script&#62;alert&#40;1&#41;&#60;&#47;script&#62;');
+		expect(mail.html).toContain('O&#39;Brien&#32;&#38;&#32;&#34;Co&#34;');
 		expect(mail.subject).toBe('Hi <script>alert(1)</script>');
 		expect(mail.text).toBe('Hallo <script>alert(1)</script> O\'Brien & "Co"');
 	});
@@ -62,11 +63,46 @@ describe('rundmail: inhalt', () => {
 			'Hallo <script>alert(1)</script>,\n\n20 % auf alles: https://konta.at/preise.\nBis bald'
 		);
 		expect(mail.html).not.toContain('<script>');
-		expect(mail.html).toContain('<p style="margin:0 0 16px">Hallo &lt;script&gt;');
+		expect(mail.html).toContain('<p style="margin:0 0 16px">Hallo &#60;script&#62;');
 		expect(mail.html).toContain(
 			'<a href="https://konta.at/preise" style="color:#5b2da8">https://konta.at/preise</a>.<br>'
 		);
 		expect(mail.html).toContain('<title>Weihnachten</title>');
+	});
+
+	it('kodiert Platzhalter-Werte so, dass sie in keinem Attribut ausbrechen', () => {
+		const vars = {
+			firstName: 'y onerror=alert(1)',
+			lastName: '`x`',
+			companyName: 'Müller & Söhne'
+		};
+		// Vorlage, die die Prüfung nie durchließe: Platzhalter in einem Attribut ohne Anführungszeichen.
+		const { html } = renderBroadcast(
+			{
+				subject: 'x',
+				mode: 'html',
+				body: '<img alt={{firstName}} title={{lastName}}><p>{{companyName}}</p>'
+			},
+			vars
+		);
+		const alt = /<img alt=([^ >]*) title=([^ >]*)>/.exec(html);
+		expect(alt?.[1]).toBe('y&#32;onerror&#61;alert&#40;1&#41;');
+		expect(alt?.[2]).toBe('&#96;x&#96;');
+		for (const value of [alt?.[1], alt?.[2]]) expect(value).toMatch(/^[^\s"'=<>`]+$/);
+		// Umlaute bleiben lesbar.
+		expect(html).toContain('<p>Müller&#32;&#38;&#32;Söhne</p>');
+		expect(encodePlaceholderValue('Zoë 😀-Ålborg')).toBe('Zoë&#32;&#128512;&#45;Ålborg');
+	});
+
+	it('Textmodus: Namen werden nie zu Links oder Markup', () => {
+		const mail = renderBroadcast(
+			{ subject: 'Hi {{firstName}}', mode: 'text', body: 'Hallo {{firstName}}' },
+			{ firstName: 'https://evil.at/"><b>x', lastName: '', companyName: '' }
+		);
+		expect(mail.html).not.toContain('<a ');
+		expect(mail.html).not.toContain('<b>');
+		expect(mail.html).toContain('<title>Hi https&#58;&#47;&#47;evil');
+		expect(mail.text).toBe('Hallo https://evil.at/"><b>x');
 	});
 
 	it('verlinkt keine Anführungszeichen aus dem Text in Attribute', () => {
@@ -186,7 +222,7 @@ describe('rundmail: inhalt', () => {
 		).toEqual({
 			ok: false,
 			error:
-				'Platzhalter gehen im HTML nur im Text, nicht in Tags, Attributen (etwa in einem Link), Kommentaren, <style> oder <script>.'
+				'Platzhalter gehen im HTML nur im Text, nicht in Tags, Attributen (etwa in einem Link), Kommentaren, <style>, <script>, <title> oder ähnlichen Elementen und nicht nach <svg> oder <math>.'
 		});
 		// Im Textmodus gibt es keine Tags.
 		expect(
@@ -226,6 +262,45 @@ describe('rundmail: inhalt', () => {
 		expect(hasPlaceholderInTag(`<img//alt='>{{firstName}}'>`)).toBe(true);
 		// fehlender Wert: `>` beendet den Tag
 		expect(hasPlaceholderInTag(`<a href=>{{firstName}}</a>`)).toBe(false);
+	});
+
+	it('Kommentare enden wie im Browser', () => {
+		expect(hasPlaceholderInTag('<!--> <a title="--> {{firstName}}">')).toBe(true);
+		expect(hasPlaceholderInTag('<!---> <a title="--> {{firstName}}">')).toBe(true);
+		expect(hasPlaceholderInTag('<!-- x --!> <a title="--> {{firstName}}">')).toBe(true);
+		expect(hasPlaceholderInTag('<!-- x --!><p>{{firstName}}</p>')).toBe(false);
+		expect(hasPlaceholderInTag('<!----><p>{{firstName}}</p>')).toBe(false);
+		// Bedingte Kommentare für Outlook bleiben möglich, ohne Platzhalter darin.
+		const outlook =
+			'<!--[if mso]><table><tr><td><![endif]--><p>Hallo {{firstName}}</p><!--[if mso]></td></tr></table><![endif]-->' +
+			'<!--[if !mso]><!--><p>{{lastName}}</p><!--<![endif]-->';
+		expect(hasPlaceholderInTag(outlook)).toBe(false);
+		expect(hasPlaceholderInTag('<!--[if mso]><p>{{firstName}}</p><![endif]-->')).toBe(true);
+	});
+
+	it('Elemente mit Rohtext, SVG, MathML und CDATA', () => {
+		for (const tag of [
+			'textarea',
+			'title',
+			'xmp',
+			'iframe',
+			'noembed',
+			'noframes',
+			'noscript',
+			'plaintext'
+		]) {
+			expect(
+				hasPlaceholderInTag(`<${tag}><a title='</${tag}><img alt="'>" title=x{{firstName}}>`)
+			).toBe(true);
+		}
+		expect(
+			hasPlaceholderInTag(`<svg><![CDATA[><a title="]]><img title='">' alt=x{{firstName}}>`)
+		).toBe(true);
+		expect(hasPlaceholderInTag('<title>x</title><p>{{firstName}}</p>')).toBe(false);
+		expect(hasPlaceholderInTag('<p>{{firstName}}</p><svg></svg>')).toBe(false);
+		// ab <svg> oder <math> gar keine Platzhalter mehr
+		expect(hasPlaceholderInTag('<svg></svg><p>{{firstName}}</p>')).toBe(true);
+		expect(hasPlaceholderInTag('<math></math><p>{{firstName}}</p>')).toBe(true);
 	});
 
 	it('Platzhalter in Konstrukten, die der Browser als Kommentar liest, sind nicht erlaubt', () => {
