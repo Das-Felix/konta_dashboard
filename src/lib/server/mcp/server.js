@@ -355,7 +355,7 @@ export function createMcpServer() {
 		'emails',
 		{
 			title: 'Mails',
-			description: `Wie /mails: Plattform-Mails aus email_logs. Kennzahlen und Verlauf im Zeitraum, Aufschlüsselung nach Typ und ein Protokoll (${EMAIL_PAGE_SIZE} pro Seite, unabhängig vom Zeitraum) mit Suche nach Empfänger, Name, Unternehmen, Message-ID oder User-ID. Status: ${statusKeys.join(', ')}.`,
+			description: `Wie /mails: Plattform-Mails aus email_logs. Kennzahlen und Verlauf im Zeitraum, Aufschlüsselung nach Typ und ein Protokoll (${EMAIL_PAGE_SIZE} pro Seite, unabhängig vom Zeitraum) mit Suche nach Empfänger, Name, Unternehmen, Message-ID oder User-ID. Status: ${statusKeys.join(', ')}. Bei Rundmails steht im Protokoll scheduledAt (geplanter Versand, ISO in UTC): liegt er in der Zukunft, ist eine Mail mit Status SENT noch nicht verschickt.`,
 			inputSchema: {
 				days: days(30),
 				search: z.string().max(120).default(''),
@@ -394,7 +394,7 @@ export function createMcpServer() {
 		{
 			title: 'Rundmails',
 			description:
-				'Wie „Bisherige Rundmails“ unter /rundmail: Rundmails, die Admins aus dem Dashboard verschickt haben (email_logs mit type = broadcast, gruppiert nach metadata.broadcastId), neueste zuerst. Pro Rundmail Betreff, Format, Empfängerauswahl, Admin, Zeitpunkt und Anzahl pro Status (unclear: PENDING mit Fehlertext, unklar ob Lettermint sie angenommen hat). unclearTotal: alle Mails mit unklarem Ausgang über alle Rundmails, unabhängig von limit. Der Inhalt der Mails wird nicht gespeichert. Nur lesend, Versand geht nur im Dashboard.',
+				'Wie „Bisherige Rundmails“ unter /rundmail: Rundmails, die Admins aus dem Dashboard verschickt haben (email_logs mit type = broadcast, gruppiert nach metadata.broadcastId), neueste zuerst. Pro Rundmail Betreff, Format, Empfängerauswahl, Admin, Zeitpunkt und Anzahl pro Status (unclear: PENDING mit Fehlertext, unklar ob Lettermint sie angenommen hat). scheduledAt: geplanter Versand (ISO in UTC), null bei sofortigem Versand; liegt er in der Zukunft, sind die Mails mit Status SENT zwar an Lettermint übergeben, aber noch nicht verschickt. unclearTotal: alle Mails mit unklarem Ausgang über alle Rundmails, unabhängig von limit. Der Inhalt der Mails wird nicht gespeichert. Nur lesend, Versand und Planen gehen nur im Dashboard.',
 			inputSchema: { limit: z.number().int().min(1).max(200).default(50) },
 			annotations: READ_ONLY
 		},

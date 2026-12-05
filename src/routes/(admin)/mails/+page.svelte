@@ -19,7 +19,7 @@
 		formatPercent,
 		formatRelative
 	} from '#lib/format.js';
-	import { EMAIL_STATUS, EMAIL_TYPES, emailTypeLabel } from '#lib/labels.js';
+	import { EMAIL_TYPES, emailStatusOf, emailTypeLabel } from '#lib/labels.js';
 
 	/** @type {import('./$types').PageProps} */
 	let { data } = $props();
@@ -75,13 +75,13 @@
 	}
 
 	/**
-	 * @param {{ status: string, stale: boolean }} row
+	 * Geplante Rundmail-Mails sind `SENT`, heißen bis zum Zeitpunkt aber
+	 * „Geplant“.
+	 *
+	 * @param {{ status: string, stale: boolean, scheduledAt?: string | null }} row
 	 */
 	function statusOf(row) {
-		if (row.stale) return { label: 'Hängt', tone: /** @type {const} */ ('error') };
-		return (
-			EMAIL_STATUS[row.status] ?? { label: row.status, tone: /** @type {const} */ ('neutral') }
-		);
+		return emailStatusOf(row);
 	}
 
 	const headClass = 'text-label px-4 py-3 text-left font-semibold whitespace-nowrap text-ink-500';
@@ -317,9 +317,14 @@
 								<td class="tnum px-4 py-3 whitespace-nowrap text-ink-700"
 									>{formatDateTime(row.createdAt)}</td
 								>
-								<td class="tnum px-4 py-3 whitespace-nowrap text-ink-500"
-									>{row.sentAt ? formatDateTime(row.sentAt) : '—'}</td
-								>
+								<td class="tnum px-4 py-3 whitespace-nowrap text-ink-500">
+									{row.sentAt ? formatDateTime(row.sentAt) : '—'}
+									{#if st.scheduledAt}
+										<span class="block text-[12px] text-violet-700"
+											>geplant für {formatDateTime(st.scheduledAt)}</span
+										>
+									{/if}
+								</td>
 							</tr>
 						{/each}
 					</tbody>
@@ -349,7 +354,11 @@
 						{/if}
 						{#if row.error}<span class="text-[12.5px] break-words text-error">{row.error}</span
 							>{/if}
-						<span class="tnum text-[12.5px] text-ink-500">{formatDateTime(row.createdAt)}</span>
+						<span class="tnum text-[12.5px] text-ink-500"
+							>{formatDateTime(row.createdAt)}{st.scheduledAt
+								? ` · geplant für ${formatDateTime(st.scheduledAt)}`
+								: ''}</span
+						>
 					</li>
 				{/each}
 			</ul>

@@ -173,6 +173,31 @@ export function formatDateTime(value) {
 }
 
 /**
+ * Langes Datum mit Uhrzeit: `24. Dezember 2026, 09:00`.
+ *
+ * @param {Date | string | null | undefined} value
+ * @returns {string}
+ */
+export function formatDateTimeLong(value) {
+	const date = toDate(value);
+	if (!date) return '—';
+	return `${formatDate(date)}, ${formatTime(date)}`;
+}
+
+/**
+ * Tag und Monat ohne Jahr: `24. Dezember`.
+ *
+ * @param {Date | string | null | undefined} value
+ * @returns {string}
+ */
+export function formatDayMonth(value) {
+	const date = toDate(value);
+	if (!date) return '—';
+	const { day, month } = viennaParts(date);
+	return `${day}. ${MONTHS_LONG[month - 1]}`;
+}
+
+/**
  * Nur Uhrzeit: `14:05`.
  *
  * @param {Date | string | null | undefined} value

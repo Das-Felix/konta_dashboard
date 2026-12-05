@@ -89,4 +89,28 @@ describe('rundmail: übersprungene beim erneuten versuch', () => {
 			'2 erneut versendet, 1 übersprungen, weil Einwilligung oder bestätigte E-Mail inzwischen fehlen.'
 		);
 	});
+
+	it('geplant: übergeben statt versendet, solange der Zeitpunkt vor uns liegt', () => {
+		const now = Date.parse('2026-12-05T10:00:00Z');
+		const planned = { ...EMPTY, sent: 40, scheduledAt: '2026-12-24T08:00:00.000Z' };
+		expect(describeResult(planned, 3, now)).toEqual({
+			tone: 'info',
+			title: 'Rundmail geplant',
+			summary: '40 an Lettermint übergeben, Versand am 24. Dezember 2026, 09:00.',
+			canRetry: false
+		});
+		expect(describeResult({ ...planned, failed: 2, retryable: 2 }, 3, now)).toMatchObject({
+			title: 'Rundmail mit Fehlern geplant',
+			canRetry: true
+		});
+		expect(describeResult({ ...planned, sent: 2, retried: 2 }, 3, now)).toMatchObject({
+			title: 'Fehlgeschlagene erneut geplant',
+			summary: '2 erneut an Lettermint übergeben, Versand am 24. Dezember 2026, 09:00.'
+		});
+		// Danach wie ein normaler Versand.
+		expect(describeResult(planned, 3, Date.parse('2026-12-24T09:00:00Z'))).toMatchObject({
+			title: 'Rundmail verschickt',
+			summary: '40 versendet.'
+		});
+	});
 });

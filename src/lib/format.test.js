@@ -5,7 +5,9 @@ import {
 	formatChange,
 	formatDate,
 	formatDateTime,
+	formatDateTimeLong,
 	formatDayHeading,
+	formatDayMonth,
 	formatDayLabel,
 	formatEuro,
 	formatNumber,
@@ -28,6 +30,8 @@ describe('format', () => {
 		expect(formatDate(new Date('2025-12-31T23:30:00Z'))).toBe('1. Jänner 2026');
 		expect(formatDateTime(new Date('2026-07-01T10:05:00Z'))).toBe('01.07.2026, 12:05');
 		expect(viennaDayKey(new Date('2026-03-29T22:30:00Z'))).toBe('2026-03-30');
+		expect(formatDateTimeLong(new Date('2026-12-24T08:00:00Z'))).toBe('24. Dezember 2026, 09:00');
+		expect(formatDayMonth(new Date('2026-12-31T23:30:00Z'))).toBe('1. Jänner');
 		expect(formatDayLabel('2026-10-04')).toBe('4. Okt');
 	});
 

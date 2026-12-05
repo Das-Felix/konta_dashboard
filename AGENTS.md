@@ -31,7 +31,13 @@ Internes Dashboard für Konta (siehe README). Liest die Datenbank der Konta-App
   `broadcastId` gehört zu genau einem Inhalt (`metadata.contentHash`), ein
   zweiter Versand damit schickt nur `FAILED`-Zeilen erneut (nie `SENT` oder
   `PENDING`). Unklarer Ausgang bei Lettermint (Timeout, 5xx) bleibt `PENDING`,
-  nie `FAILED`. Filter und Rendering sind reine Module in
+  nie `FAILED`. Später senden nur über `scheduled_at` von Lettermint (kein
+  Timer, keine Tabelle): Wiener Ortszeit aus dem Formular, umgerechnet und
+  geprüft auf dem Server vor dem Code (`src/lib/broadcast/schedule.js`).
+  Der Zeitpunkt steht beim ersten Versand in `metadata.scheduledAt` und gilt
+  für die ganze `broadcastId`, ein erneuter Versuch nimmt den gespeicherten.
+  Geplante Mails sind `SENT`, heißen bis zum Zeitpunkt aber nie
+  „versendet“ (`emailStatusOf()`, `isScheduledAhead()`). Filter und Rendering sind reine Module in
   `src/lib/broadcast/`, geteilt von Vorschau und Versand, und laufen in
   linearer Zeit (keine Regex, die bei offenen Tags quadratisch wird).
   Fremdes HTML nur im `<iframe sandbox="">`, nie `{@html}`.

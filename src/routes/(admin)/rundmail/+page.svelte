@@ -12,7 +12,7 @@
 	import Button from '#lib/components/ui/Button.svelte';
 	import Notice from '#lib/components/ui/Notice.svelte';
 	import PageHeader from '#lib/components/ui/PageHeader.svelte';
-	import { formatDateTime, formatNumber } from '#lib/format.js';
+	import { formatDateTime, formatDateTimeLong, formatNumber } from '#lib/format.js';
 	import {
 		AUDIENCE_GROUPS,
 		AUDIENCE_PRESETS,
@@ -36,6 +36,16 @@
 		validateContent
 	} from '#lib/broadcast/render.js';
 	import { describeResult, isUncertainError, phaseAfter } from '#lib/broadcast/result.js';
+	import {
+		SCHEDULE_MAX_LEAD_DAYS,
+		SCHEDULE_MAX_LEAD_MS,
+		SCHEDULE_MIN_LEAD_MS,
+		describeSchedule,
+		isScheduledAhead,
+		parseSchedule,
+		scheduleButtonLabel,
+		toLocalInputValue
+	} from '#lib/broadcast/schedule.js';
 
 	/** @type {import('./$types').PageProps} */
 	let { data, form } = $props();
@@ -234,6 +244,25 @@
 	/** @type {Record<string, boolean>} */
 	let submitting = $state({});
 
+	// Zeitpunkt
+	//
+	// „Später senden“ schickt die Wiener Ortszeit aus dem Feld. Der Server
+	// rechnet sie selbst um und prüft sie vor dem Code; die Prüfung hier ist
+	// nur für Knopf und Hinweis. Gilt nur für den ersten Versand, ein
+	// erneuter Versuch bleibt beim gespeicherten Zeitpunkt der Rundmail.
+	let sendWhen = $state(/** @type {'now' | 'later'} */ ('now'));
+	let scheduledLocal = $state('');
+	let now = $state(Date.now());
+	$effect(() => {
+		const timer = setInterval(() => (now = Date.now()), 30_000);
+		return () => clearInterval(timer);
+	});
+	const planning = $derived(phase === 'draft' && sendWhen === 'later');
+	const schedule = $derived(planning ? parseSchedule(scheduledLocal, now) : null);
+	const plannedAt = $derived(schedule?.ok ? schedule.scheduledAt : null);
+	/** Zeitpunkt dieser Rundmail laut Datenbank (ab dem ersten Versand). */
+	const storedSchedule = $derived(historyRow?.scheduledAt ?? null);
+
 	function restoreContent() {
 		if (!sentContent) return;
 		subject = sentContent.subject;
@@ -262,6 +291,8 @@
 		body = '';
 		mode = 'text';
 		code = '';
+		sendWhen = 'now';
+		scheduledLocal = '';
 		resetChanges();
 	}
 
@@ -296,9 +327,11 @@
 					: '';
 			const failed = historyRow?.failed ?? 0;
 			const question =
-				phase === 'draft'
-					? `Rundmail „${subject.trim()}“ jetzt an ${count} Empfänger senden?${consent}`
-					: `${failed > 0 ? `Bis zu ${formatNumber(failed)}` : 'Die'} fehlgeschlagenen Mails der Rundmail „${subject.trim()}“ erneut senden? Neue Empfänger kommen nicht dazu, und wer die Mail schon hat, bekommt sie nicht noch einmal.`;
+				phase !== 'draft'
+					? `${failed > 0 ? `Bis zu ${formatNumber(failed)}` : 'Die'} fehlgeschlagenen Mails der Rundmail „${subject.trim()}“ erneut senden? Neue Empfänger kommen nicht dazu, und wer die Mail schon hat, bekommt sie nicht noch einmal.`
+					: plannedAt
+						? `Rundmail „${subject.trim()}“ für ${formatDateTimeLong(plannedAt)} an ${count} Empfänger planen?${consent} Die Mails gehen jetzt an Lettermint und lassen sich hier nicht mehr absagen.`
+						: `Rundmail „${subject.trim()}“ jetzt an ${count} Empfänger senden?${consent}`;
 			if (!window.confirm(question)) {
 				cancel();
 				return;
@@ -908,6 +941,17 @@
 							<div class="mt-3">
 								<Button type="button" variant="secondary" onclick={startNew}>Neue Rundmail</Button>
 							</div>
+							{#if storedSchedule}
+								<Notice class="mt-3">
+									{#if isScheduledAhead(storedSchedule, now)}
+										{describeSchedule(storedSchedule)}. Erneut gesendete Mails gehen zum selben
+										Zeitpunkt raus.
+									{:else}
+										Der geplante Zeitpunkt ({formatDateTimeLong(storedSchedule)}) ist vorbei. Erneut
+										gesendete Mails gehen sofort raus.
+									{/if}
+								</Notice>
+							{/if}
 							{#if contentChanged}
 								<Notice tone="error" class="mt-3">
 									Du hast Betreff, Format oder Inhalt geändert. Fehlgeschlagene gehen nur mit dem
@@ -919,6 +963,60 @@
 									>
 								</Notice>
 							{/if}
+						{/if}
+						{#if phase === 'draft'}
+							<div class="mt-5 flex flex-col gap-3 border-t border-ink-100 pt-5">
+								<fieldset class="m-0 border-0 p-0">
+									<legend class="mb-1.5 p-0 text-sm font-semibold text-ink">Zeitpunkt</legend>
+									<div class="inline-flex gap-0.5 rounded-md bg-ink-100/70 p-1">
+										<label class={segmentClass}>
+											<input
+												type="radio"
+												name="when"
+												value="now"
+												bind:group={sendWhen}
+												class="sr-only"
+											/>
+											Jetzt senden
+										</label>
+										<label class={segmentClass}>
+											<input
+												type="radio"
+												name="when"
+												value="later"
+												bind:group={sendWhen}
+												class="sr-only"
+											/>
+											Später senden
+										</label>
+									</div>
+								</fieldset>
+								{#if sendWhen === 'later'}
+									<label class="flex flex-col gap-1.5">
+										<span class="text-sm font-semibold text-ink"
+											>Datum und Uhrzeit (Wiener Zeit)</span
+										>
+										<input
+											type="datetime-local"
+											name="scheduledLocal"
+											bind:value={scheduledLocal}
+											min={toLocalInputValue(now + SCHEDULE_MIN_LEAD_MS)}
+											max={toLocalInputValue(now + SCHEDULE_MAX_LEAD_MS)}
+											class="{inputClass} tnum w-full sm:w-[240px]"
+										/>
+									</label>
+									{#if schedule && !schedule.ok && scheduledLocal}
+										<p class="m-0 text-[13.5px] text-error">{schedule.error}</p>
+									{/if}
+									<Notice>
+										Frühestens in {SCHEDULE_MIN_LEAD_MS / 60_000} Minuten, höchstens {SCHEDULE_MAX_LEAD_DAYS}
+										Tage im Voraus. Die Mails gehen gleich an Lettermint und werden dort zum Zeitpunkt
+										verschickt. Empfänger, Adressen und Einwilligungen gelten so, wie sie jetzt sind.
+										Absagen oder ändern geht hier danach nicht mehr, nur in Lettermint pro Mail. Planen
+										braucht dort den Tarif Growth oder Pro.
+									</Notice>
+								{/if}
+							</div>
 						{/if}
 						<div
 							class="mt-5 flex flex-col gap-3 border-t border-ink-100 pt-5 sm:flex-row sm:items-end"
@@ -944,11 +1042,16 @@
 									tooMany ||
 									(duplicateActive && !confirmDuplicate) ||
 									contentChanged ||
+									(planning && !plannedAt) ||
 									code.replace(/\s/g, '').length !== 6 ||
 									submitting.send}
 							>
 								{#if phase === 'retry'}
 									Fehlgeschlagene erneut senden
+								{:else if planning && plannedAt}
+									{scheduleButtonLabel(plannedAt)}
+								{:else if planning}
+									Zeitpunkt wählen
 								{:else}
 									An {formatNumber(postedIds.length)} Empfänger senden
 								{/if}
@@ -988,9 +1091,18 @@
 					<tbody>
 						{#each rundmail.history as row (row.broadcastId)}
 							<tr class="border-b border-ink-100 align-top last:border-b-0">
-								<td class="tnum px-1 py-2 whitespace-nowrap text-ink-500"
-									>{formatDateTime(row.createdAt)}</td
-								>
+								<td class="tnum px-1 py-2 whitespace-nowrap text-ink-500">
+									{formatDateTime(row.createdAt)}
+									{#if row.scheduledAt && isScheduledAhead(row.scheduledAt, now)}
+										<span class="block text-[12px] font-semibold text-violet-700"
+											>{describeSchedule(row.scheduledAt)}</span
+										>
+									{:else if row.scheduledAt}
+										<span class="block text-[12px]"
+											>Versand am {formatDateTimeLong(row.scheduledAt)}</span
+										>
+									{/if}
+								</td>
 								<td class="max-w-[320px] px-1 py-2">
 									<span class="block truncate font-semibold text-ink">{row.subject ?? '—'}</span>
 									{#if row.audience}
@@ -1008,7 +1120,16 @@
 									>{row.adminEmail ?? '—'}</td
 								>
 								<td class="tnum px-1 py-2 text-right text-ink">{formatNumber(row.total)}</td>
-								<td class="tnum px-1 py-2 text-right text-ink">{formatNumber(row.sent)}</td>
+								<td class="tnum px-1 py-2 text-right text-ink">
+									{formatNumber(row.sent)}
+									{#if row.sent > 0 && row.scheduledAt && isScheduledAhead(row.scheduledAt, now)}
+										<span
+											class="block text-[12px] text-violet-700"
+											title="An Lettermint übergeben, verschickt wird zum geplanten Zeitpunkt."
+											>übergeben</span
+										>
+									{/if}
+								</td>
 								<td
 									class="tnum px-1 py-2 text-right {row.failed
 										? 'font-semibold text-error'

@@ -12,6 +12,9 @@
  *   `details.conflicts` nennt die Mails, deren Key schon benutzt ist (anderer
  *   Inhalt, läuft noch, oder ein früherer Versuch endete unklar, etwa mit
  *   5xx; dann bleibt der Key 24 Stunden gesperrt).
+ * - Geplanter Versand: `scheduled_at` pro Mail, die Antwort hat dann Status
+ *   `scheduled` statt `pending` (beides angenommen). Absagen oder verschieben
+ *   geht nur über die Team-API oder das Dashboard von Lettermint, nicht hier.
  * - 429 wird mit `Retry-After` begrenzt wiederholt.
  * - Das Token steht nur im Header, nie in Fehlern oder Logs.
  */
@@ -36,12 +39,16 @@ const MAX_RETRY_WAIT_SECONDS = 30;
  * @property {Record<string, string>} [metadata]
  * @property {{ name: string, value: string }[]} [tags]
  * @property {string} [idempotency_key] nur im Batch, pro Mail
+ * @property {string} [scheduled_at] geplanter Versand, ISO 8601 in UTC
+ *   (`2026-12-24T08:00:00.000Z`); Lettermint erlaubt 30 Sekunden bis 30 Tage
+ *   nach Eingang. Ohne: sofort.
  */
 
 /**
  * @typedef {Object} SendResult
  * @property {string} messageId
- * @property {string} status `pending` oder `scheduled`
+ * @property {string} status `pending` oder `scheduled`; beides heißt angenommen
+ * @property {string | null} [scheduledAt] bei `scheduled` der Zeitpunkt in UTC
  */
 
 /**
@@ -204,7 +211,11 @@ function parseSendResult(item) {
 	/** @type {any} */
 	const data = item;
 	if (!data || typeof data.message_id !== 'string' || !data.message_id) return null;
-	return { messageId: data.message_id, status: String(data.status ?? 'pending') };
+	return {
+		messageId: data.message_id,
+		status: String(data.status ?? 'pending'),
+		scheduledAt: typeof data.scheduled_at === 'string' ? data.scheduled_at : null
+	};
 }
 
 /**

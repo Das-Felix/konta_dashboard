@@ -8,9 +8,10 @@
  * die Seite sie bei Bedarf auch im Browser nutzen kann.
  */
 
+import { formatDateTimeLong } from './format.js';
 import {
 	actionLabel,
-	EMAIL_STATUS,
+	emailStatusOf,
 	emailTypeLabel,
 	entityTypeLabel,
 	eventLabel,
@@ -243,9 +244,12 @@ export function buildTimeline({
 	for (const mail of emails) {
 		// Benachrichtigungs-Mails stehen schon beim Eintrag der Benachrichtigung.
 		if (mail.type === 'notification') continue;
+		const state = emailStatusOf(mail, now.getTime());
 		const status = mail.stale
 			? 'hängt im Versand'
-			: (EMAIL_STATUS[mail.status]?.label ?? mail.status).toLowerCase();
+			: state.scheduledAt
+				? `geplant für ${formatDateTimeLong(state.scheduledAt)}`
+				: state.label.toLowerCase();
 		push({
 			id: `mail-${mail.id}`,
 			at: mail.sentAt ?? mail.createdAt,

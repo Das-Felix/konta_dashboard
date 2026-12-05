@@ -19,12 +19,19 @@ const db = { failUpdates: false, rows: new Map() };
 function execute(text, params) {
 	if (text.includes('pg_advisory_xact_lock')) return { rows: [] };
 	if (text.includes("metadata->>'contentHash'")) {
-		const hashes = new Set(
+		// SELECT DISTINCT über Inhalt und Zeitpunkt.
+		const pairs = new Map(
 			[...db.rows.values()]
 				.filter((row) => row.metadata.broadcastId === params[1])
-				.map((row) => row.metadata.contentHash ?? null)
+				.map((row) => {
+					const pair = {
+						hash: row.metadata.contentHash ?? null,
+						scheduledAt: row.metadata.scheduledAt ?? null
+					};
+					return [JSON.stringify(pair), pair];
+				})
 		);
-		return { rows: [...hashes].map((hash) => ({ hash })) };
+		return { rows: [...pairs.values()] };
 	}
 	if (text.includes('SELECT "dedupeKey", status::text AS status, attempts')) {
 		const keys = /** @type {string[]} */ (params[0]);
@@ -304,6 +311,137 @@ describe('rundmail: versand', () => {
 		]);
 		expect(retry).toMatchObject({ sent: 1, failed: 0, retried: 1, alreadySent: 4 });
 		expect(row(1)).toMatchObject({ status: 'SENT', attempts: 2, error: null });
+	});
+
+	it('geplant: Zeitpunkt in metadata und als scheduled_at an jeder Mail', async () => {
+		const at = '2026-12-24T08:00:00.000Z';
+		const now = () => Date.parse('2026-12-05T10:00:00Z');
+		/** @type {any[]} */
+		const sent = [];
+		const result = await run({
+			scheduledAt: at,
+			now,
+			sendBatch: async (messages) => {
+				sent.push(...messages);
+				// Lettermint antwortet bei geplanten Mails mit `scheduled`.
+				return messages.map((message) => ({
+					messageId: `id-${message.to[0]}`,
+					status: 'scheduled',
+					scheduledAt: '2026-12-24T08:00:00+00:00'
+				}));
+			}
+		});
+		expect(result).toMatchObject({ sent: 5, failed: 0, unknown: 0, scheduledAt: at });
+		expect(sent).toHaveLength(5);
+		expect(sent.every((message) => message.scheduled_at === at)).toBe(true);
+		expect([...db.rows.values()].every((entry) => entry.status === 'SENT')).toBe(true);
+		expect([...db.rows.values()].every((entry) => entry.metadata.scheduledAt === at)).toBe(true);
+		const insert = statements.find((statement) => statement.text.includes('INSERT INTO'));
+		expect(JSON.parse(insert?.params[6])).toMatchObject({ scheduledAt: at });
+	});
+
+	it('sofort: kein scheduled_at und kein Zeitpunkt in metadata', async () => {
+		/** @type {any[]} */
+		const sent = [];
+		const result = await run({
+			sendBatch: async (messages) => {
+				sent.push(...messages);
+				return accept(messages);
+			}
+		});
+		expect(result.scheduledAt).toBeNull();
+		expect(sent.some((message) => 'scheduled_at' in message)).toBe(false);
+		expect(row(0).metadata).not.toHaveProperty('scheduledAt');
+	});
+
+	it('erneuter Versuch nimmt den gespeicherten Zeitpunkt, nie einen neuen', async () => {
+		const at = '2026-12-24T08:00:00.000Z';
+		const start = Date.parse('2026-12-05T10:00:00Z');
+		await run({
+			scheduledAt: at,
+			now: () => start,
+			sendBatch: async (messages) => {
+				const bad = messages.findIndex((message) => message.to[0] === 'user1@example.at');
+				if (bad >= 0) {
+					throw lmError(422, 'Recipient rejected', {
+						accepted: messages.slice(0, bad).map((_, index) => ({ index, messageId: `m${index}` })),
+						acceptedListed: true
+					});
+				}
+				return accept(messages);
+			}
+		});
+		expect(row(1)).toMatchObject({ status: 'FAILED', attempts: 1 });
+
+		// Noch in der Zukunft: derselbe Zeitpunkt, auch wenn die Seite einen
+		// anderen (oder keinen) schickt.
+		/** @type {any[]} */
+		const again = [];
+		const retry = await run({
+			scheduledAt: '2026-12-30T08:00:00.000Z',
+			now: () => start + 3_600_000,
+			sendBatch: async (messages) => {
+				again.push(...messages);
+				return accept(messages);
+			}
+		});
+		expect(again.map((message) => message.scheduled_at)).toEqual([at]);
+		expect(retry).toMatchObject({ sent: 1, retried: 1, scheduledAt: at });
+		expect([...db.rows.values()].every((entry) => entry.metadata.scheduledAt === at)).toBe(true);
+	});
+
+	it('erneuter Versuch nach dem geplanten Zeitpunkt geht sofort raus', async () => {
+		const at = '2026-12-24T08:00:00.000Z';
+		await run({
+			scheduledAt: at,
+			now: () => Date.parse('2026-12-05T10:00:00Z'),
+			sendBatch: async () => {
+				throw lmError(401, 'Unauthenticated.');
+			}
+		});
+		expect(row(0)).toMatchObject({ status: 'FAILED', attempts: 0 });
+
+		/** @type {any[]} */
+		const again = [];
+		const retry = await run({
+			now: () => Date.parse('2026-12-24T08:00:00Z') - 60_000,
+			sendBatch: async (messages) => {
+				again.push(...messages);
+				return accept(messages);
+			}
+		});
+		// Eine Minute vorher ist zu knapp für Lettermint: sofort senden.
+		expect(again).toHaveLength(5);
+		expect(again.some((message) => 'scheduled_at' in message)).toBe(false);
+		expect(retry).toMatchObject({ sent: 5, scheduledAt: null });
+		// Die Zeilen behalten den ursprünglichen Zeitpunkt.
+		expect(row(0).metadata.scheduledAt).toBe(at);
+	});
+
+	it('Wiederholungen eines Batches mit offenem Ausgang tragen denselben Zeitpunkt', async () => {
+		const at = '2026-12-24T08:00:00.000Z';
+		let clock = Date.parse(at) - 2 * 60_000 - 1;
+		/** @type {any[][]} */
+		const calls = [];
+		let failOnce = true;
+		await run({
+			scheduledAt: at,
+			recipients: recipients(2),
+			now: () => clock,
+			sendBatch: async (messages) => {
+				calls.push(messages);
+				// Die Zeit läuft weiter, der Batch bleibt derselbe.
+				clock += 10 * 60_000;
+				if (failOnce) {
+					failOnce = false;
+					throw lmError(503, 'Service unavailable');
+				}
+				return accept(messages);
+			}
+		});
+		expect(calls).toHaveLength(2);
+		expect(calls[0]).toEqual(calls[1]);
+		expect(calls[0][0].scheduled_at).toBe(at);
 	});
 
 	it('nimmt beim erneuten Versuch keine neuen Empfänger und keine offenen dazu', async () => {
@@ -837,6 +975,34 @@ describe('rundmail: plan und inhalt', () => {
 		]);
 		expect(two).toMatchObject({ recipients: 5, broadcasts: 2, at: '2026-12-01T11:00:00.000Z' });
 		expect(two?.message).toContain('2-mal, zuletzt am');
+		const planned = describeDuplicate(
+			[
+				{
+					broadcastId: 'a',
+					createdAt: new Date('2026-12-01T09:05:00Z'),
+					total: 40,
+					scheduledAt: new Date('2026-12-24T08:00:00Z')
+				}
+			],
+			Date.parse('2026-12-05T10:00:00Z')
+		);
+		expect(planned?.message).toMatch(
+			/^Eine Rundmail mit genau diesem Inhalt wurde am .+ an 40 Empfänger an Lettermint übergeben und ist für 24\. Dezember 2026, 09:00 geplant\./
+		);
+		// Nach dem Zeitpunkt wieder wie verschickt.
+		expect(
+			describeDuplicate(
+				[
+					{
+						broadcastId: 'a',
+						createdAt: new Date('2026-12-01T09:05:00Z'),
+						total: 40,
+						scheduledAt: new Date('2026-12-01T10:00:00Z')
+					}
+				],
+				Date.parse('2026-12-01T12:00:00Z')
+			)?.message
+		).toContain('raus.');
 	});
 
 	it('Fingerabdruck hängt an Format, Betreff und Inhalt', () => {
@@ -878,6 +1044,12 @@ describe('rundmail: eingaben', () => {
 		expect(
 			buildMessage(mail, 'a@b.at', { ...CONFIG, replyTo: 'support@konta.at' }).reply_to
 		).toEqual(['support@konta.at']);
+		expect(
+			buildMessage(mail, 'a@b.at', CONFIG, { scheduledAt: '2026-12-24T08:00:00.000Z' }).scheduled_at
+		).toBe('2026-12-24T08:00:00.000Z');
+		expect(buildMessage(mail, 'a@b.at', CONFIG, { scheduledAt: null })).not.toHaveProperty(
+			'scheduled_at'
+		);
 	});
 
 	it('drosselt Testmails pro Admin', () => {

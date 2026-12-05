@@ -23,6 +23,7 @@
 import { randomUUID } from 'node:crypto';
 import { BROADCAST_UNCLEAR_PREFIX, COMPED_SOURCE } from '#lib/server/queries/shared.js';
 import { prepareBroadcast, renderPrepared } from '#lib/broadcast/render.js';
+import { scheduleForSend } from '#lib/broadcast/schedule.js';
 import {
 	BROADCAST_CHUNK_SIZE,
 	BROADCAST_TYPE,
@@ -377,10 +378,15 @@ export function revokePlan({ companyId, expected, actor }) {
  * @property {number} skipped wären (erneut) beschickt worden, sind aber ausgeschlossen
  *   (`excludeFromClaim`: Einwilligung oder bestätigte E-Mail fehlt inzwischen)
  * @property {number} unrecorded versendet oder versucht, Status aber nicht gespeichert
+ * @property {string | null} scheduledAt geplanter Versand der jetzt übergebenen
+ *   Mails (ISO in UTC), `null`, wenn sie sofort rausgingen
  * @property {string | null} error erster Fehler, für die Anzeige
  */
 
 const GENERIC_SEND_ERROR = 'Interner Fehler beim Versand.';
+
+export const SCHEDULE_CONFLICT =
+	'Diese Rundmail hat in der Datenbank mehr als einen geplanten Zeitpunkt. Es wurde nichts verschickt.';
 
 /** Wartezeiten vor erneuten Versuchen, wenn der Ausgang offen ist. */
 export const UNKNOWN_RETRY_DELAYS_MS = [2_000, 5_000];
@@ -750,6 +756,11 @@ function recordOutcomes(outcomes) {
  * derselben Rundmail auseinander. Haben schon vorhandene Zeilen dieser
  * Rundmail einen anderen `contentHash`, wird nichts geschrieben.
  *
+ * Der Zeitpunkt (`scheduledAt`) gehört zur `broadcastId`: beim ersten
+ * Versand steht er in `metadata` aller Zeilen (alle entstehen in dieser einen
+ * Transaktion), bei einem erneuten Versuch gilt der gespeicherte, nie der
+ * übergebene. So hat eine Rundmail nie zwei Zeitpunkte.
+ *
  * @param {{
  *   broadcastId: string,
  *   contentHash: string,
@@ -758,7 +769,7 @@ function recordOutcomes(outcomes) {
  *   maxAttempts: number,
  *   exclude: Set<string>
  * }} params
- * @returns {Promise<{ items: BroadcastItem[], plan: import('#lib/server/broadcast.js').BroadcastPlan, skipped: number }>}
+ * @returns {Promise<{ items: BroadcastItem[], plan: import('#lib/server/broadcast.js').BroadcastPlan, skipped: number, scheduledAt: string | null }>}
  */
 function claimRows({ broadcastId, contentHash, recipients, metadata, maxAttempts, exclude }) {
 	const byKey = new Map(
@@ -771,7 +782,8 @@ function claimRows({ broadcastId, contentHash, recipients, metadata, maxAttempts
 			`konta-admin:broadcast:${broadcastId}`
 		]);
 		const hashes = await db.query(
-			`SELECT DISTINCT l.metadata->>'contentHash' AS hash
+			`SELECT DISTINCT l.metadata->>'contentHash' AS hash,
+				l.metadata->>'scheduledAt' AS "scheduledAt"
 			FROM email_logs l
 			WHERE l.type = $1 AND l.metadata->>'broadcastId' = $2`,
 			[BROADCAST_TYPE, broadcastId]
@@ -779,6 +791,17 @@ function claimRows({ broadcastId, contentHash, recipients, metadata, maxAttempts
 		if (hashes.rows.some((row) => row.hash !== contentHash)) {
 			throw new ManageError(CONTENT_CHANGED);
 		}
+		const stored = [...new Set(hashes.rows.map((row) => row.scheduledAt ?? null))];
+		if (stored.length > 1) {
+			// Kann nur entstehen, wenn jemand die Zeilen von außen ändert.
+			throw new ManageError(SCHEDULE_CONFLICT);
+		}
+		const retry = hashes.rows.length > 0;
+		const scheduledAt = retry
+			? (stored[0] ?? null)
+			: typeof metadata.scheduledAt === 'string'
+				? metadata.scheduledAt
+				: null;
 
 		const existing = await db.query(
 			`SELECT "dedupeKey", status::text AS status, attempts
@@ -794,7 +817,7 @@ function claimRows({ broadcastId, contentHash, recipients, metadata, maxAttempts
 			})),
 			// Hat die Rundmail schon Zeilen, ist das ein erneuter Versuch: keine
 			// neuen Empfänger, nur fehlgeschlagene noch einmal.
-			{ retry: hashes.rows.length > 0, maxAttempts }
+			{ retry, maxAttempts }
 		);
 		// Ausgeschlossene erst nach dem Plan unter der Sperre entfernen: wer
 		// jetzt fehlgeschlagen ist (auch wenn die Zeile bei der Prüfung noch
@@ -874,7 +897,7 @@ function claimRows({ broadcastId, contentHash, recipients, metadata, maxAttempts
 		// Reihenfolge wie die Empfängerliste.
 		const order = new Map(keys.map((key, index) => [key, index]));
 		items.sort((a, b) => (order.get(a.dedupeKey) ?? 0) - (order.get(b.dedupeKey) ?? 0));
-		return { items, plan, skipped };
+		return { items, plan, skipped, scheduledAt };
 	});
 }
 
@@ -895,6 +918,14 @@ function claimRows({ broadcastId, contentHash, recipients, metadata, maxAttempts
  * 2. Versand in Batches (`sendChunk`), erst dort wird pro Batch gerendert
  *    (nie alle Mails auf einmal im Speicher). Der `dedupeKey` ist der
  *    Idempotency-Key bei Lettermint, auch beim erneuten Versuch.
+ *    Geplant (`scheduledAt`, schon geprüft, ISO in UTC): der Zeitpunkt steht
+ *    beim ersten Versand in `metadata`, jede Mail bekommt ihn als
+ *    `scheduled_at`. Beim erneuten Versuch gilt der gespeicherte Zeitpunkt
+ *    (siehe `claimRows`); ist er vorbei oder weniger als
+ *    `SCHEDULE_SEND_MARGIN_MS` entfernt, gehen die Mails sofort raus. Das
+ *    wird pro Batch einmal entschieden, damit Wiederholungen desselben
+ *    Batches denselben Inhalt (und damit dasselbe Idempotency-Ergebnis)
+ *    haben.
  * 3. Nach jedem Batch eine eigene Transaktion mit `SENT`, `FAILED` oder
  *    (unklar) `PENDING` mit Meldung. Nach einem schweren Fehler oder offenem
  *    Ausgang wird der Rest als `FAILED` „Nicht versucht“ markiert, ohne
@@ -909,6 +940,8 @@ function claimRows({ broadcastId, contentHash, recipients, metadata, maxAttempts
  *   config: import('#lib/server/broadcast.js').BroadcastConfig,
  *   sendBatch: (messages: import('#lib/server/lettermint.js').LettermintMessage[]) => Promise<import('#lib/server/lettermint.js').SendResult[]>,
  *   excludeFromClaim?: Iterable<string>,
+ *   scheduledAt?: string | null,
+ *   now?: () => number,
  *   chunkSize?: number,
  *   maxAttempts?: number,
  *   sleep?: (ms: number) => Promise<void>,
@@ -925,6 +958,8 @@ export async function sendBroadcast({
 	config,
 	sendBatch,
 	excludeFromClaim = [],
+	scheduledAt = null,
+	now = Date.now,
 	chunkSize = BROADCAST_CHUNK_SIZE,
 	maxAttempts = MAX_BROADCAST_ATTEMPTS,
 	sleep,
@@ -944,10 +979,17 @@ export async function sendBroadcast({
 		withoutVerified: recipients.filter((recipient) => !recipient.verified).length,
 		adminUserId: actor.id,
 		adminEmail: actor.email,
-		source: 'konta-admin'
+		source: 'konta-admin',
+		// Nur beim ersten Versand verwendet, danach gilt der gespeicherte.
+		...(scheduledAt ? { scheduledAt } : {})
 	};
 
-	const { items, plan, skipped } = await claimRows({
+	const {
+		items,
+		plan,
+		skipped,
+		scheduledAt: schedule
+	} = await claimRows({
 		broadcastId,
 		contentHash,
 		recipients,
@@ -970,6 +1012,7 @@ export async function sendBroadcast({
 		exhausted: plan.exhausted,
 		skipped,
 		unrecorded: 0,
+		scheduledAt: null,
 		error: null
 	};
 	const attemptsBefore = new Map(items.map((item) => [item.logId, item.attempts]));
@@ -992,6 +1035,8 @@ export async function sendBroadcast({
 				attempted: 0
 			}));
 		} else {
+			// Pro Batch einmal entscheiden (siehe oben), nie zwischen Wiederholungen.
+			const sendAt = scheduleForSend(schedule, now());
 			// Erst hier rendern: nur ein Batch Mails im Speicher.
 			const sent = await sendChunk(
 				batch.map((item) => ({
@@ -1003,7 +1048,8 @@ export async function sendBroadcast({
 						config,
 						{
 							idempotencyKey: item.dedupeKey,
-							metadata: { broadcastId, userId: item.recipient.id, type: BROADCAST_TYPE }
+							metadata: { broadcastId, userId: item.recipient.id, type: BROADCAST_TYPE },
+							scheduledAt: sendAt
 						}
 					)
 				})),
@@ -1011,6 +1057,9 @@ export async function sendBroadcast({
 				{ sleep, retryDelays }
 			);
 			outcomes = sent.outcomes;
+			if (sendAt && sent.outcomes.some((outcome) => outcome.status === 'SENT')) {
+				result.scheduledAt = sendAt;
+			}
 			result.error ??= sent.error;
 			if (sent.abort) abortReason = sent.abort;
 		}

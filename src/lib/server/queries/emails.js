@@ -33,6 +33,9 @@ export const EMAIL_STATUS_FILTERS = {
  */
 const STALE_PENDING = `l.status = 'PENDING' AND l."updatedAt" < now() AT TIME ZONE 'UTC' - interval '15 minutes' AND NOT ${BROADCAST_UNCLEAR_SQL}`;
 
+/** Zeitpunkt einer geplanten Rundmail-Mail, sonst `NULL`. */
+const SCHEDULED_AT = `CASE WHEN l.type = 'broadcast' THEN l.metadata->>'scheduledAt' END AS "scheduledAt"`;
+
 /** @param {number} days */
 const since = (days) => `l."createdAt" >= ${viennaDayStart(days - 1)}`;
 
@@ -139,6 +142,9 @@ export async function getEmailTypeOptions() {
  * @property {string | null} lastName
  * @property {string | null} companyName
  * @property {boolean} stale
+ * @property {string | null} scheduledAt geplanter Versand einer Rundmail-Mail
+ *   (`metadata.scheduledAt`, ISO in UTC). Liegt er in der Zukunft, ist eine
+ *   Zeile `SENT` bei Lettermint, aber noch nicht verschickt.
  */
 
 /**
@@ -173,7 +179,7 @@ export async function listEmailLogs({ search, status, type, page }) {
 			`SELECT l.id, l.type, l.status, l.attempts, l."toEmail", l.error, l."messageId",
 				l."sentAt", l."createdAt", l."updatedAt", l."userId",
 				u."firstName", u."lastName", c."companyName",
-				(${STALE_PENDING}) AS stale
+				(${STALE_PENDING}) AS stale, ${SCHEDULED_AT}
 			${from}
 			ORDER BY l."createdAt" DESC
 			LIMIT ${EMAIL_PAGE_SIZE} OFFSET $${params.length + 1}`,
@@ -192,7 +198,7 @@ export async function listEmailLogs({ search, status, type, page }) {
 export function getUserEmails(userId) {
 	return query(
 		`SELECT l.id, l.type, l.status, l.attempts, l."toEmail", l.error, l."sentAt",
-			l."createdAt", l."updatedAt", (${STALE_PENDING}) AS stale
+			l."createdAt", l."updatedAt", (${STALE_PENDING}) AS stale, ${SCHEDULED_AT}
 		FROM email_logs l
 		WHERE l."userId" = $1
 		ORDER BY l."createdAt" DESC

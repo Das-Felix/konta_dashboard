@@ -3,7 +3,8 @@
  * Tests dieselben Texte sehen.
  */
 
-import { formatNumber } from '#lib/format.js';
+import { formatDateTimeLong, formatNumber } from '#lib/format.js';
+import { isScheduledAhead } from './schedule.js';
 
 /**
  * Was die Seite vom Ergebnis braucht (`BroadcastResult` aus
@@ -21,25 +22,35 @@ import { formatNumber } from '#lib/format.js';
  * @property {number} inProgress
  * @property {number} exhausted
  * @property {number} unrecorded
+ * @property {string | null} [scheduledAt] geplanter Versand der übergebenen Mails (ISO in UTC)
  * @property {string | null} error
  */
 
 const count = formatNumber;
 
 /**
+ * Geplant heißt: die Mails liegen bei Lettermint (`SENT` in der Datenbank),
+ * verschickt werden sie erst zum Zeitpunkt. Solange der in der Zukunft
+ * liegt, sagt der Text „übergeben“ und „geplant“, nie „versendet“.
+ *
  * @param {ResultCounts} result
  * @param {number} maxAttempts
+ * @param {number} [now]
  * @returns {{ tone: 'info' | 'error', title: string, summary: string, canRetry: boolean }}
  */
-export function describeResult(result, maxAttempts) {
+export function describeResult(result, maxAttempts, now = Date.now()) {
 	const problems = result.failed + result.unknown + result.unrecorded;
+	const scheduled = result.sent > 0 && isScheduledAhead(result.scheduledAt, now);
 	/** @type {string[]} */
 	const parts = [];
 	if (result.sent > 0 || problems === 0) {
+		const again = result.retried > 0 && result.retried === result.sent + problems;
 		parts.push(
-			result.retried > 0 && result.retried === result.sent + problems
-				? `${count(result.sent)} erneut versendet`
-				: `${count(result.sent)} versendet`
+			scheduled
+				? `${count(result.sent)} ${again ? 'erneut ' : ''}an Lettermint übergeben, Versand am ${formatDateTimeLong(/** @type {string} */ (result.scheduledAt))}`
+				: again
+					? `${count(result.sent)} erneut versendet`
+					: `${count(result.sent)} versendet`
 		);
 	}
 	if (result.failed > 0) {
@@ -73,10 +84,13 @@ export function describeResult(result, maxAttempts) {
 	}
 
 	const canRetry = result.retryable > 0 && result.unrecorded === 0;
-	let title = 'Rundmail verschickt';
+	let title = scheduled ? 'Rundmail geplant' : 'Rundmail verschickt';
 	if (result.sent === 0) title = 'Nichts verschickt';
-	else if (problems > 0) title = 'Rundmail mit Fehlern verschickt';
-	else if (result.retried > 0) title = 'Fehlgeschlagene erneut gesendet';
+	else if (problems > 0)
+		title = scheduled ? 'Rundmail mit Fehlern geplant' : 'Rundmail mit Fehlern verschickt';
+	else if (result.retried > 0) {
+		title = scheduled ? 'Fehlgeschlagene erneut geplant' : 'Fehlgeschlagene erneut gesendet';
+	}
 
 	return {
 		tone: result.sent === 0 || problems > 0 ? 'error' : 'info',

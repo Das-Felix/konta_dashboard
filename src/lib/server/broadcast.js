@@ -13,7 +13,8 @@ import {
 } from '$app/env/private';
 import { getManageAccess } from '#lib/server/manage/access.js';
 import { createLettermintClient } from '#lib/server/lettermint.js';
-import { formatDateTime, formatNumber } from '#lib/format.js';
+import { formatDateTime, formatDateTimeLong, formatNumber } from '#lib/format.js';
+import { isScheduledAhead } from '#lib/broadcast/schedule.js';
 
 /** Höchstzahl Empfänger pro Rundmail. */
 export const MAX_RECIPIENTS = 5000;
@@ -191,6 +192,7 @@ export function planBroadcast(keys, existing, { retry, maxAttempts = MAX_BROADCA
  * @property {string} broadcastId
  * @property {Date} createdAt
  * @property {number} total
+ * @property {Date | null} [scheduledAt] geplanter Versand dieser Rundmail
  *
  * @typedef {Object} DuplicateNotice
  * @property {string} message
@@ -200,23 +202,33 @@ export function planBroadcast(keys, existing, { retry, maxAttempts = MAX_BROADCA
  */
 
 /**
- * Warnung, wenn derselbe Inhalt in den letzten 24 Stunden schon unter einer
- * anderen `broadcastId` rausging. `null`, wenn nicht.
+ * Warnung, wenn derselbe Inhalt unter einer anderen `broadcastId` in den
+ * letzten 24 Stunden rausging oder geplant ist (siehe
+ * `findRecentSameContent`). `null`, wenn nicht.
  *
  * @param {SameContentRow[]} rows neueste zuerst
+ * @param {number} [now]
  * @returns {DuplicateNotice | null}
  */
-export function describeDuplicate(rows) {
+export function describeDuplicate(rows, now = Date.now()) {
 	if (rows.length === 0) return null;
 	const latest = rows.reduce((a, b) => (b.createdAt > a.createdAt ? b : a));
 	const recipients = rows.reduce((sum, row) => sum + row.total, 0);
+	const planned = rows.filter((row) => isScheduledAhead(row.scheduledAt, now));
 	const when = formatDateTime(latest.createdAt);
 	const what =
 		rows.length === 1
 			? `am ${when} an ${formatNumber(recipients)} Empfänger`
 			: `${rows.length}-mal, zuletzt am ${when}, an zusammen ${formatNumber(recipients)} Empfänger`;
+	const next = planned.reduce(
+		(a, b) => (/** @type {Date} */ (b.scheduledAt) < /** @type {Date} */ (a.scheduledAt) ? b : a),
+		planned[0]
+	);
+	const intro = next?.scheduledAt
+		? `Eine Rundmail mit genau diesem Inhalt wurde ${what} an Lettermint übergeben und ist für ${formatDateTimeLong(next.scheduledAt)} geplant.`
+		: `Eine Rundmail mit genau diesem Inhalt ging ${what} raus.`;
 	return {
-		message: `Eine Rundmail mit genau diesem Inhalt ging ${what} raus. Es wurde nichts verschickt. Willst du sie wirklich noch einmal senden, bestätige das unten.`,
+		message: `${intro} Es wurde nichts verschickt. Willst du sie wirklich noch einmal senden, bestätige das unten.`,
 		at: latest.createdAt.toISOString(),
 		recipients,
 		broadcasts: rows.length
@@ -229,7 +241,8 @@ export function describeDuplicate(rows) {
  * @param {import('#lib/broadcast/render.js').RenderedMail} mail
  * @param {string} toEmail
  * @param {BroadcastConfig} config
- * @param {{ idempotencyKey?: string, metadata?: Record<string, string> }} [extra]
+ * @param {{ idempotencyKey?: string, metadata?: Record<string, string>, scheduledAt?: string | null }} [extra]
+ *   `scheduledAt`: geplanter Versand (ISO in UTC), wird `scheduled_at`
  * @returns {import('#lib/server/lettermint.js').LettermintMessage}
  */
 export function buildMessage(mail, toEmail, config, extra = {}) {
@@ -242,7 +255,8 @@ export function buildMessage(mail, toEmail, config, extra = {}) {
 		text: mail.text,
 		...(config.replyTo ? { reply_to: [config.replyTo] } : {}),
 		...(extra.metadata ? { metadata: extra.metadata } : {}),
-		...(extra.idempotencyKey ? { idempotency_key: extra.idempotencyKey } : {})
+		...(extra.idempotencyKey ? { idempotency_key: extra.idempotencyKey } : {}),
+		...(extra.scheduledAt ? { scheduled_at: extra.scheduledAt } : {})
 	};
 }
 

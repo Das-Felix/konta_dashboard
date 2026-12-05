@@ -13,6 +13,8 @@
  * hier nichts kaputt machen.
  */
 
+import { isScheduledAhead } from './broadcast/schedule.js';
+
 /**
  * @typedef {'green' | 'soft' | 'neutral' | 'ink' | 'error'} Tone
  */
@@ -248,6 +250,28 @@ export const EMAIL_STATUS = {
 	SKIPPED: { label: 'Übersprungen', tone: 'neutral' },
 	PENDING: { label: 'Läuft', tone: 'soft' }
 };
+
+/**
+ * Status einer Zeile aus `email_logs` für die Anzeige. Eine geplante
+ * Rundmail-Mail ist `SENT` (bei Lettermint angenommen), verschickt wird sie
+ * aber erst zum Zeitpunkt: bis dahin heißt sie „Geplant“.
+ *
+ * @param {{ status: string, stale?: boolean, scheduledAt?: string | Date | null }} row
+ * @param {number} [now]
+ * @returns {{ label: string, tone: Tone, scheduledAt: Date | null }}
+ */
+export function emailStatusOf(row, now = Date.now()) {
+	if (row.stale) return { label: 'Hängt', tone: 'error', scheduledAt: null };
+	if (row.status === 'SENT' && isScheduledAhead(row.scheduledAt, now)) {
+		return {
+			label: 'Geplant',
+			tone: 'soft',
+			scheduledAt: new Date(/** @type {string | Date} */ (row.scheduledAt))
+		};
+	}
+	const known = EMAIL_STATUS[row.status] ?? { label: row.status, tone: 'neutral' };
+	return { ...known, scheduledAt: null };
+}
 
 /**
  * Analytics-Ereignisse der Konta-App. Gruppen dienen den Filtern und der

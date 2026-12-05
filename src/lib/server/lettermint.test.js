@@ -44,8 +44,8 @@ describe('lettermint', () => {
 		const client = createLettermintClient({ token: TOKEN, fetch });
 		const results = await client.sendBatch(messages());
 		expect(results).toEqual([
-			{ messageId: 'm1', status: 'pending' },
-			{ messageId: 'm2', status: 'pending' }
+			{ messageId: 'm1', status: 'pending', scheduledAt: null },
+			{ messageId: 'm2', status: 'pending', scheduledAt: null }
 		]);
 		const [url, init] = /** @type {any} */ (fetch.mock.calls[0]);
 		expect(url).toBe('https://api.lettermint.co/v1/send/batch');
@@ -56,13 +56,36 @@ describe('lettermint', () => {
 		expect(JSON.parse(init.body)).toHaveLength(2);
 	});
 
+	it('schickt scheduled_at pro Mail mit und nimmt „scheduled“ als angenommen', async () => {
+		const at = '2026-12-24T08:00:00.000Z';
+		const fetch = vi.fn(async () =>
+			reply(202, [
+				{ message_id: 'm1', status: 'scheduled', scheduled_at: '2026-12-24T08:00:00+00:00' },
+				{ message_id: 'm2', status: 'scheduled', scheduled_at: '2026-12-24T08:00:00+00:00' }
+			])
+		);
+		const client = createLettermintClient({ token: TOKEN, fetch });
+		const results = await client.sendBatch(
+			messages().map((message) => ({ ...message, scheduled_at: at }))
+		);
+		expect(results).toEqual([
+			{ messageId: 'm1', status: 'scheduled', scheduledAt: '2026-12-24T08:00:00+00:00' },
+			{ messageId: 'm2', status: 'scheduled', scheduledAt: '2026-12-24T08:00:00+00:00' }
+		]);
+		const [, init] = /** @type {any} */ (fetch.mock.calls[0]);
+		const body = JSON.parse(init.body);
+		expect(body.map((/** @type {any} */ item) => item.scheduled_at)).toEqual([at, at]);
+		expect(body[0].idempotency_key).toBe('broadcast:b:0');
+	});
+
 	it('Einzelversand setzt den Idempotency-Key als Header', async () => {
 		const fetch = vi.fn(async () => reply(202, { message_id: 'm1', status: 'pending' }));
 		const client = createLettermintClient({ token: TOKEN, fetch });
 		const [message] = messages(1);
 		expect(await client.send(message, { idempotencyKey: 'test:1' })).toEqual({
 			messageId: 'm1',
-			status: 'pending'
+			status: 'pending',
+			scheduledAt: null
 		});
 		const [url, init] = /** @type {any} */ (fetch.mock.calls[0]);
 		expect(url).toBe('https://api.lettermint.co/v1/send');

@@ -30,7 +30,6 @@
 	} from '#lib/format.js';
 	import {
 		CURRENT_TOOL_LABELS,
-		EMAIL_STATUS,
 		FEATURE_FLAG_LABELS,
 		GUIDE_STEP_LABELS,
 		INTERVAL_LABELS,
@@ -41,6 +40,7 @@
 		PLAN_LABELS,
 		UVA_PERIOD_LABELS,
 		VAT_MODE_LABELS,
+		emailStatusOf,
 		emailTypeLabel,
 		labelOf
 	} from '#lib/labels.js';
@@ -498,16 +498,16 @@
 			{:else}
 				<ul class="m-0 list-none divide-y divide-ink-100 p-0">
 					{#each data.emails.slice(0, 8) as mail (mail.id)}
-						{@const st = mail.stale
-							? { label: 'Hängt', tone: /** @type {const} */ ('error') }
-							: (EMAIL_STATUS[mail.status] ?? { label: mail.status, tone: 'neutral' })}
+						{@const st = emailStatusOf(
+							/** @type {{ status: string, stale: boolean, scheduledAt: string | null }} */ (mail)
+						)}
 						<li class="flex items-start justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
 							<span class="min-w-0">
 								<span class="block truncate text-[14px] text-ink">{emailTypeLabel(mail.type)}</span>
 								<span class="tnum block text-[12.5px] text-ink-500"
-									>{formatDateTime(mail.sentAt ?? mail.createdAt)}{mail.attempts > 1
-										? ` · ${mail.attempts} Versuche`
-										: ''}</span
+									>{formatDateTime(mail.sentAt ?? mail.createdAt)}{st.scheduledAt
+										? ` · geplant für ${formatDateTime(st.scheduledAt)}`
+										: ''}{mail.attempts > 1 ? ` · ${mail.attempts} Versuche` : ''}</span
 								>
 								{#if mail.error}
 									<span class="block text-[12.5px] break-words text-error">{mail.error}</span>

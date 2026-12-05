@@ -178,4 +178,29 @@ describe('timeline', () => {
 			meta: ['fehlgeschlagen', '3 Versuche']
 		});
 	});
+
+	it('zeigt eine geplante Rundmail als geplant, bis der Zeitpunkt da ist', () => {
+		const mail = {
+			id: 'b1',
+			type: 'broadcast',
+			status: 'SENT',
+			attempts: 1,
+			error: null,
+			stale: false,
+			scheduledAt: '2026-12-24T08:00:00.000Z',
+			sentAt: new Date('2026-12-05T10:00:00Z'),
+			createdAt: new Date('2026-12-05T10:00:00Z')
+		};
+		const user = {
+			createdAt: new Date('2026-10-01T08:00:00Z'),
+			emailVerifiedAt: null,
+			onboardingCompletedAt: null
+		};
+		const before = buildTimeline({ user, emails: [mail], now: new Date('2026-12-05T12:00:00Z') });
+		expect(before.find((item) => item.source === 'mail')?.meta).toEqual([
+			'geplant für 24. Dezember 2026, 09:00'
+		]);
+		const after = buildTimeline({ user, emails: [mail], now: new Date('2026-12-24T09:00:00Z') });
+		expect(after.find((item) => item.source === 'mail')?.meta).toEqual(['versendet']);
+	});
 });

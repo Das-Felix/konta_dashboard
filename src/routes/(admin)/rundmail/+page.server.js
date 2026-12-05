@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { error, fail } from '@sveltejs/kit';
 import { SAMPLE_RECIPIENT, validateContent, renderBroadcast } from '#lib/broadcast/render.js';
 import { conditionViolations, describeFilter, parseFilter } from '#lib/broadcast/audience.js';
+import { parseSchedule } from '#lib/broadcast/schedule.js';
 import {
 	MAX_BROADCAST_ATTEMPTS,
 	MAX_RECIPIENTS,
@@ -190,6 +191,19 @@ export const actions = {
 				error: 'Die Auswahl ist ungültig. Lad die Seite bitte neu.'
 			});
 		}
+		const when = field(form, 'when') || 'now';
+		if (when !== 'now' && when !== 'later') {
+			return fail(400, { action: 'send', error: 'Die Seite ist veraltet. Lad sie bitte neu.' });
+		}
+		/**
+		 * Geplanter Versand (ISO in UTC), vom Server aus der Wiener Ortszeit des
+		 * Formulars berechnet. Gilt nur beim ersten Versand, ein erneuter Versuch
+		 * nimmt den gespeicherten Zeitpunkt der Rundmail (`sendBroadcast`).
+		 *
+		 * @type {string | null}
+		 */
+		let scheduledAt = null;
+
 		const idSet = new Set(ids);
 		const added = new Set(addedIds.filter((id) => idSet.has(id)));
 
@@ -219,6 +233,14 @@ export const actions = {
 				return fail(409, { action: 'send', error: CONTENT_CHANGED });
 			}
 			const retry = progress.hashes.length > 0;
+
+			if (!retry && when === 'later') {
+				const schedule = parseSchedule(field(form, 'scheduledLocal'), Date.now());
+				if (!schedule.ok) {
+					return fail(400, { action: 'send', started: false, error: schedule.error });
+				}
+				scheduledAt = schedule.scheduledAt;
+			}
 
 			// Der Filter lief im Browser auf dem Stand beim Laden der Seite.
 			// Einwilligung und Bestätigung zählen aber jetzt. Beim ersten Versand
@@ -319,7 +341,8 @@ export const actions = {
 				actor: { id: manager.id, email: manager.email },
 				config,
 				sendBatch: (messages) => client.sendBatch(messages),
-				excludeFromClaim: excluded
+				excludeFromClaim: excluded,
+				scheduledAt
 			});
 			return { action: 'send', broadcastId, result };
 		} catch (err) {

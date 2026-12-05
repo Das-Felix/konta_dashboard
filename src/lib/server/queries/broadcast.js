@@ -5,6 +5,7 @@
 
 import { query } from '#lib/server/db.js';
 import { audienceGroup } from '#lib/broadcast/audience.js';
+import { scheduleTime } from '#lib/broadcast/schedule.js';
 import { BROADCAST_UNCLEAR_SQL as UNCLEAR_SQL, statusSql } from './shared.js';
 
 /**
@@ -121,33 +122,51 @@ export async function getBroadcastProgress(broadcastId, keys) {
 
 /**
  * Andere Rundmails mit genau diesem Inhalt aus den letzten 24 Stunden (gegen
- * doppelten Versand nach verlorener Antwort und neu geladener Seite). Zählt
- * nur Mails, die raus sind oder sein könnten (`SENT`, `PENDING`); eine
- * Rundmail, bei der alles fehlgeschlagen ist, taucht nicht auf.
+ * doppelten Versand nach verlorener Antwort und neu geladener Seite). Eine
+ * geplante zählt auch, solange ihr Zeitpunkt nicht länger als 24 Stunden
+ * vorbei ist, selbst wenn sie früher angelegt wurde. Zählt nur Mails, die
+ * raus sind oder sein könnten (`SENT`, `PENDING`); eine Rundmail, bei der
+ * alles fehlgeschlagen ist, taucht nicht auf.
+ *
+ * `scheduledAt` steht als ISO-Text in UTC in `metadata` (immer dasselbe
+ * Format aus `toISOString()`), der Vergleich als Text mit `COLLATE "C"`
+ * ist deshalb chronologisch und kann an kaputten Werten nicht scheitern.
  *
  * @param {string} contentHash
  * @param {string} broadcastId die aktuelle, zählt nicht
  * @returns {Promise<import('#lib/server/broadcast.js').SameContentRow[]>}
  */
 export async function findRecentSameContent(contentHash, broadcastId) {
+	const since = new Date(Date.now() - 24 * 3_600_000).toISOString();
 	const rows = await query(
 		`SELECT l.metadata->>'broadcastId' AS "broadcastId", min(l."createdAt") AS "createdAt",
-			count(*) AS total
+			count(*) AS total, max(l.metadata->>'scheduledAt') AS "scheduledAt"
 		FROM email_logs l
 		WHERE l.type = 'broadcast'
 			AND l.status IN ('SENT', 'PENDING')
 			AND l.metadata->>'contentHash' = $1
 			AND l.metadata->>'broadcastId' <> $2
-			AND l."createdAt" > now() AT TIME ZONE 'UTC' - interval '24 hours'
+			AND (l."createdAt" > now() AT TIME ZONE 'UTC' - interval '24 hours'
+				OR (l.metadata->>'scheduledAt') COLLATE "C" > $3)
 		GROUP BY 1
 		ORDER BY 2 DESC`,
-		[contentHash, broadcastId]
+		[contentHash, broadcastId, since]
 	);
 	return rows.map((row) => ({
 		broadcastId: String(row.broadcastId),
 		createdAt: new Date(row.createdAt),
-		total: Number(row.total)
+		total: Number(row.total),
+		scheduledAt: scheduleDate(row.scheduledAt)
 	}));
+}
+
+/**
+ * @param {unknown} value ISO-Text aus `metadata.scheduledAt`
+ * @returns {Date | null}
+ */
+function scheduleDate(value) {
+	const time = scheduleTime(value);
+	return time === null ? null : new Date(time);
 }
 
 /**
@@ -178,6 +197,9 @@ export async function countUnclearBroadcastMails() {
  * @property {number} unclear `PENDING` mit Unklar-Meldung: unklar, ob Lettermint sie angenommen hat
  * @property {number} withoutMarketing Empfänger ohne Marketing-Einwilligung beim Versand
  * @property {number} withoutVerified Empfänger ohne bestätigte E-Mail beim Versand
+ * @property {Date | null} scheduledAt geplanter Versand (`metadata.scheduledAt`),
+ *   `null` bei sofortigem Versand. Liegt er in der Zukunft, sind Mails `SENT`
+ *   zwar bei Lettermint, aber noch nicht verschickt.
  */
 
 /**
@@ -188,8 +210,8 @@ export async function countUnclearBroadcastMails() {
  * @param {number} [limit]
  * @returns {Promise<BroadcastHistoryRow[]>}
  */
-export function listBroadcasts(limit = 50) {
-	return query(
+export async function listBroadcasts(limit = 50) {
+	const rows = await query(
 		`SELECT l.metadata->>'broadcastId' AS "broadcastId",
 			max(l.metadata->>'subject') AS subject,
 			max(l.metadata->>'mode') AS mode,
@@ -197,6 +219,7 @@ export function listBroadcasts(limit = 50) {
 			max(l.metadata->>'adminEmail') AS "adminEmail",
 			min(l."createdAt") AS "createdAt",
 			max(l."sentAt") AS "lastSentAt",
+			max(l.metadata->>'scheduledAt') AS "scheduledAt",
 			count(*) AS total,
 			count(*) FILTER (WHERE l.status = 'SENT') AS sent,
 			count(*) FILTER (WHERE l.status = 'FAILED') AS failed,
@@ -211,5 +234,8 @@ export function listBroadcasts(limit = 50) {
 		ORDER BY min(l."createdAt") DESC
 		LIMIT $1`,
 		[limit]
+	);
+	return /** @type {BroadcastHistoryRow[]} */ (
+		rows.map((row) => ({ ...row, scheduledAt: scheduleDate(row.scheduledAt) }))
 	);
 }

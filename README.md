@@ -187,6 +187,22 @@ die nicht mehr im Test sind.
   Mails pro Anfrage, eine Mail pro Empfänger). Lettermint hängt dort selbst
   einen Abmeldelink an und überspringt abgemeldete oder gesperrte Adressen.
   Höchstens 5000 Empfänger pro Rundmail.
+- **Später senden:** im Feld „Senden“ zwischen „Jetzt senden“ und „Später
+  senden“ wählen, Datum und Uhrzeit gelten in Wiener Zeit, frühestens 5
+  Minuten und höchstens 28 Tage im Voraus (Lettermint erlaubt 30 Sekunden bis
+  30 Tage). Der Server rechnet die Ortszeit selbst in UTC um
+  (`src/lib/broadcast/schedule.js`) und prüft sie vor dem Code; eine Uhrzeit
+  in der Lücke der Sommerzeit oder in der doppelten Stunde der Winterzeit
+  (jeweils 02:00 bis 02:59) lehnt er mit Grund ab. Geplant wird über
+  Lettermint selbst (`scheduled_at` pro Mail, braucht dort den Tarif Growth
+  oder Pro): der Versand läuft sofort wie oben, nur liefert Lettermint zum
+  Zeitpunkt aus. Empfänger, Adressen, Einwilligung und Inhalt stehen also
+  beim Planen fest. Absagen oder verschieben geht hier nicht, nur in
+  Lettermint (Dashboard oder Team-API, pro Mail). Der Zeitpunkt steht in
+  `metadata.scheduledAt` aller Zeilen; angenommene Mails sind `SENT`, bis zum
+  Zeitpunkt zeigen „Bisherige Rundmails“, `/mails`, die Nutzerseite und das
+  MCP-Tool `broadcasts` sie als geplant. Kein Timer, keine neue Tabelle, keine
+  neuen Rechte in der Datenbank. Die Testmail geht immer sofort.
 - **Erneut senden:** ein Entwurf behält seine `broadcastId`, bis du nach dem
   Versand „Neue Rundmail“ wählst (das leert Betreff, Inhalt und einzelne
   Änderungen, mit Rückfrage, solange noch etwas offen ist). Ab dem ersten
@@ -207,10 +223,15 @@ die nicht mehr im Test sind.
   so ein Konto nicht beansprucht. Wer die Mail schon hat oder bei wem sie noch offen ist, bekommt
   sie nicht noch einmal. Erst wenn nichts mehr offen ist, gibt es keinen
   Senden-Knopf mehr, nur „Neue Rundmail“. Enter in einem Eingabefeld schickt
-  nie etwas ab, weder Testmail noch Versand.
+  nie etwas ab, weder Testmail noch Versand. Eine geplante Rundmail behält
+  beim erneuten Versuch ihren gespeicherten Zeitpunkt (der Zeitpunkt im
+  Formular zählt dann nicht): liegt er noch mehr als 2 Minuten in der
+  Zukunft, gehen die erneut gesendeten Mails zum selben Zeitpunkt raus,
+  sonst sofort.
 - **Gleicher Inhalt, neue Rundmail:** ging in den letzten 24 Stunden eine
   Rundmail mit genau diesem Inhalt (gleicher `contentHash`) unter einer
-  anderen `broadcastId` raus (gezählt werden nur Mails `SENT` oder `PENDING`,
+  anderen `broadcastId` raus oder ist sie für später geplant (bis 24 Stunden
+  nach ihrem Zeitpunkt; gezählt werden nur Mails `SENT` oder `PENDING`,
   nicht fehlgeschlagene), lehnt der Server den Versand vor dem Code ab.
   Die Seite sagt wann und an wie viele, gesendet wird erst nach „Trotzdem
   noch einmal senden“ (`confirmDuplicate=1`). Das fängt etwa eine verlorene
@@ -252,12 +273,18 @@ Schreibrolle, eine Verbindung pro Transaktion, nicht über MCP. Dazu:
 2. **Erst protokollieren, dann senden:** pro Empfänger entsteht vorab in einer
    Transaktion eine Zeile in `email_logs` (`type = 'broadcast'`, Status
    `PENDING`, `dedupeKey = broadcast:<broadcastId>:<userId>`, Admin, Betreff,
-   Auswahl und `contentHash` in `metadata`). Der `dedupeKey` ist auch der
+   Auswahl, `contentHash` und bei geplantem Versand `scheduledAt` in
+   `metadata`). Der `dedupeKey` ist auch der
    Idempotency-Key bei Lettermint. Die App fasst diese Zeilen nie an (sie
    versucht nur Zeilen erneut, die sie mit demselben `dedupeKey` selbst
    verschickt).
 3. **Eine ID, ein Inhalt:** `contentHash` ist SHA-256 über Format, Betreff und
    Inhalt. Kommt dieselbe `broadcastId` mit anderem Inhalt, wird abgelehnt.
+   Der Zeitpunkt gehört ebenso zur ID: alle Zeilen entstehen in einer
+   Transaktion mit demselben `scheduledAt`, ein erneuter Versuch liest ihn
+   aus den Zeilen statt aus dem Formular. Er ist deshalb kein Teil der
+   Prüfung (sonst ließe sich nach dem Zeitpunkt nichts mehr erneut senden),
+   und eine ID hat trotzdem nie zwei Zeitpunkte.
    Mit gleichem Inhalt ist es ein erneuter Versuch: es entstehen keine neuen
    Zeilen (Empfänger ohne Zeile werden nicht beschickt und als „gehören
    nicht zu dieser Rundmail“ gemeldet), Zeilen `FAILED` mit weniger als 3

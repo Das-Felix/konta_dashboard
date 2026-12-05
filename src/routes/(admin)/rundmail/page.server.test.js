@@ -249,6 +249,71 @@ describe('rundmail: aktion senden', () => {
 		expect(sendBroadcast.mock.calls[0][0].excludeFromClaim).toEqual(['u1', 'u2']);
 	});
 
+	it('plant den Versand: Wiener Zeit, vom Server in UTC umgerechnet', async () => {
+		vi.useFakeTimers({ now: new Date('2026-12-05T10:00:00Z'), toFake: ['Date'] });
+		try {
+			const result = await send({ when: 'later', scheduledLocal: '2026-12-24T09:00' });
+			expect(result).toMatchObject({ action: 'send', broadcastId: BROADCAST_ID });
+			expect(verifyStepUp).toHaveBeenCalledTimes(1);
+			expect(sendBroadcast.mock.calls[0][0].scheduledAt).toBe('2026-12-24T08:00:00.000Z');
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('sofort: kein Zeitpunkt, auch wenn das Feld etwas enthält', async () => {
+		await send({ when: 'now', scheduledLocal: '2026-12-24T09:00' });
+		expect(sendBroadcast.mock.calls[0][0].scheduledAt).toBeNull();
+	});
+
+	it.each([
+		['leer', '', 'Wähl bitte Datum und Uhrzeit'],
+		['kaputt', '24.12.2026 09:00', 'ungültig'],
+		['vorbei', '2026-12-05T10:30', 'mindestens 5 Minuten'],
+		['zu knapp', '2026-12-05T11:03', 'mindestens 5 Minuten'],
+		['zu weit', '2027-01-10T09:00', 'höchstens 28 Tage'],
+		['Sommerzeit-Lücke', '2027-03-28T02:30', 'nicht'],
+		['UTC vom Browser', '2026-12-24T08:00:00.000Z', 'ungültig']
+	])('lehnt einen ungültigen Zeitpunkt (%s) vor dem Code ab', async (_, value, message) => {
+		vi.useFakeTimers({ now: new Date('2026-12-05T10:00:00Z'), toFake: ['Date'] });
+		try {
+			const result = await send({ when: 'later', scheduledLocal: value });
+			expect(result.status).toBe(400);
+			expect(result.data.error).toContain(message);
+			expect(verifyStepUp).not.toHaveBeenCalled();
+			expect(sendBroadcast).not.toHaveBeenCalled();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('lehnt einen unbekannten Versandmodus ab', async () => {
+		const result = await send({ when: 'gestern' });
+		expect(result.status).toBe(400);
+		expect(verifyStepUp).not.toHaveBeenCalled();
+	});
+
+	it('erneuter Versuch ignoriert den Zeitpunkt aus dem Formular', async () => {
+		const { broadcastContentHash, broadcastDedupeKey } = await import('#lib/server/broadcast.js');
+		queries.getBroadcastProgress.mockResolvedValue({
+			hashes: [
+				broadcastContentHash({
+					subject: 'Neu bei Konta',
+					mode: 'text',
+					body: 'Hallo {{firstName}}'
+				})
+			],
+			rows: [
+				{ dedupeKey: broadcastDedupeKey(BROADCAST_ID, 'u1'), status: 'SENT', attempts: 1 },
+				{ dedupeKey: broadcastDedupeKey(BROADCAST_ID, 'u2'), status: 'FAILED', attempts: 1 }
+			]
+		});
+		// Auch ein vergangener Zeitpunkt stört nicht: es gilt der gespeicherte.
+		const result = await send({ when: 'later', scheduledLocal: '2020-01-01T09:00' });
+		expect(result).toMatchObject({ action: 'send' });
+		expect(sendBroadcast.mock.calls[0][0].scheduledAt).toBeNull();
+	});
+
 	it('offene Mails von Übersprungenen bleiben offen, die Rundmail ist nicht fertig', async () => {
 		const { broadcastContentHash, broadcastDedupeKey } = await import('#lib/server/broadcast.js');
 		queries.getRecipientsByIds.mockResolvedValue([
