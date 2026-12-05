@@ -116,8 +116,15 @@ vi.mock('./db.js', () => ({
 }));
 
 const { LettermintError } = await import('#lib/server/lettermint.js');
-const { ManageError, broadcastErrorMessage, chunk, isFatalSendError, sendBroadcast, sendChunk } =
-	await import('./operations.js');
+const {
+	ManageError,
+	SCHEDULE_CONFLICT,
+	broadcastErrorMessage,
+	chunk,
+	isFatalSendError,
+	sendBroadcast,
+	sendChunk
+} = await import('./operations.js');
 const {
 	broadcastContentHash,
 	broadcastDedupeKey,
@@ -416,6 +423,46 @@ describe('rundmail: versand', () => {
 		expect(retry).toMatchObject({ sent: 5, scheduledAt: null });
 		// Die Zeilen behalten den ursprünglichen Zeitpunkt.
 		expect(row(0).metadata.scheduledAt).toBe(at);
+	});
+
+	it('409 nach geändertem scheduled_at bleibt unklar, nie fehlgeschlagen', async () => {
+		// Lettermint lehnt denselben Key mit anderem Inhalt (hier: ohne
+		// scheduled_at statt mit) binnen 24 Stunden mit 409 ab.
+		const at = '2026-12-24T08:00:00.000Z';
+		await run({
+			scheduledAt: at,
+			now: () => Date.parse('2026-12-05T10:00:00Z'),
+			sendBatch: async () => {
+				throw lmError(401, 'Unauthenticated.');
+			}
+		});
+		const retry = await run({
+			now: () => Date.parse(at) + 60_000,
+			sendBatch: async (messages) => {
+				throw lmError(409, 'Idempotency conflict', {
+					conflicts: messages.map((_, index) => ({ index, key: null, outcomeUnknown: false }))
+				});
+			}
+		});
+		expect(retry.failed).toBe(0);
+		expect([...db.rows.values()].every((entry) => entry.status === 'PENDING')).toBe(true);
+		expect([...db.rows.values()].every((entry) => entry.error?.length)).toBe(true);
+	});
+
+	it('zwei Zeitpunkte in den Zeilen: nichts wird verschickt', async () => {
+		const at = '2026-12-24T08:00:00.000Z';
+		await run({
+			scheduledAt: at,
+			now: () => Date.parse('2026-12-05T10:00:00Z'),
+			sendBatch: async () => {
+				throw lmError(401, 'Unauthenticated.');
+			}
+		});
+		row(1).metadata = { ...row(1).metadata, scheduledAt: '2026-12-25T08:00:00.000Z' };
+		const sendBatch = vi.fn(accept);
+		await expect(run({ sendBatch })).rejects.toThrow(SCHEDULE_CONFLICT);
+		expect(sendBatch).not.toHaveBeenCalled();
+		expect([...db.rows.values()].every((entry) => entry.status === 'FAILED')).toBe(true);
 	});
 
 	it('Wiederholungen eines Batches mit offenem Ausgang tragen denselben Zeitpunkt', async () => {

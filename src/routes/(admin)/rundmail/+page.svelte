@@ -83,6 +83,14 @@
 	let sentIds = $state(/** @type {Set<string> | null} */ (null));
 	/** Davon beim ersten Versand einzeln hinzugefügt (ohne Prüfung der Bedingungen). */
 	let sentAddedIds = $state(/** @type {Set<string> | null} */ (null));
+	/**
+	 * Zeitpunkt aus dem ersten Versand dieser Rundmail. Geht beim erneuten
+	 * Versuch wieder mit: ging die Antwort verloren, bevor der Server Zeilen
+	 * angelegt hat, ist der erneute Versuch in Wahrheit der erste Versand,
+	 * und ohne den Zeitpunkt ginge die geplante Rundmail sofort raus. Gibt es
+	 * schon Zeilen, zählt der gespeicherte Zeitpunkt.
+	 */
+	let sentSchedule = $state(/** @type {{ when: 'now' | 'later', local: string } | null} */ (null));
 	// Ab dem Versand: genau die Empfänger dieser Rundmail, die es noch gibt,
 	// unabhängig davon, ob sie noch zum Filter passen. Neu passende Konten
 	// kommen nicht dazu.
@@ -284,6 +292,7 @@
 		sentContent = null;
 		sentIds = null;
 		sentAddedIds = null;
+		sentSchedule = null;
 		duplicate = null;
 		confirmDuplicate = false;
 		sendNotice = null;
@@ -319,6 +328,10 @@
 		const submittedIds = new Set(postedIds);
 		const submittedAddedIds = new Set(postedAddedIds);
 		const submittedKey = contentKey;
+		const submittedSchedule =
+			phase === 'draft'
+				? { when: sendWhen, local: sendWhen === 'later' ? scheduledLocal : '' }
+				: sentSchedule;
 		if (kind === 'send') {
 			const count = formatNumber(postedIds.length);
 			const consent =
@@ -366,6 +379,7 @@
 						sentContent ??= submitted;
 						sentIds ??= submittedIds;
 						sentAddedIds ??= submittedAddedIds;
+						sentSchedule ??= submittedSchedule;
 					}
 					await refreshAll().catch(() => {});
 					return;
@@ -383,6 +397,7 @@
 						sentContent = submitted;
 						sentIds ??= submittedIds;
 						sentAddedIds ??= submittedAddedIds;
+						sentSchedule ??= submittedSchedule;
 						phase = phaseAfter(outcome.result);
 						duplicate = null;
 						confirmDuplicate = false;
@@ -410,6 +425,7 @@
 						sentContent = null;
 						sentIds = null;
 						sentAddedIds = null;
+						sentSchedule = null;
 					}
 					if (failure?.duplicate) {
 						// Der Hinweis mit Bestätigung steht beim Senden.
@@ -422,6 +438,7 @@
 						sentContent ??= submitted;
 						sentIds ??= submittedIds;
 						sentAddedIds ??= submittedAddedIds;
+						sentSchedule ??= submittedSchedule;
 					}
 					// Bei Konflikten (Auswahl, Konten, Stand der Rundmail) die Daten
 					// neu laden, damit die Seite den aktuellen Stand zeigt. Die
@@ -505,6 +522,10 @@
 		<input type="hidden" name="verifiedOnly" value={verifiedOnly ? '1' : '0'} />
 		<input type="hidden" name="onboarding" value={onboarding} />
 		<input type="hidden" name="addedIds" value={postedAddedIds.join(',')} />
+		{#if phase !== 'draft' && sentSchedule}
+			<input type="hidden" name="when" value={sentSchedule.when} />
+			<input type="hidden" name="scheduledLocal" value={sentSchedule.local} />
+		{/if}
 		<input
 			type="hidden"
 			name="confirmDuplicate"
