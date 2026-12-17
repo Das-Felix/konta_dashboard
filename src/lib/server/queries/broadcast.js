@@ -5,12 +5,13 @@
 
 import { query } from '#lib/server/db.js';
 import { audienceGroup } from '#lib/broadcast/audience.js';
-import { BROADCAST_UNCLEAR_SQL as UNCLEAR_SQL, statusSql } from './shared.js';
+import { BROADCAST_UNCLEAR_SQL as UNCLEAR_SQL, OWNED_COMPANY, statusSql } from './shared.js';
 
 /**
  * Alle Nutzer mit dem, was der Filter auf der Seite braucht. Die Gruppe
  * (Zahlend, Test abgelaufen, ...) wird hier aus `statusSql()` und dem
- * Testende berechnet.
+ * Testende des eigenen Unternehmens berechnet; eingeladene Logins ohne
+ * eigenes Unternehmen landen in `none`.
  *
  * @returns {Promise<import('#lib/broadcast/audience.js').AudienceUser[]>}
  */
@@ -20,10 +21,10 @@ export async function listAudience() {
 			${statusSql('s')} AS status, s."trialEndsAt",
 			u."marketingConsentAt" IS NOT NULL AS marketing,
 			u."emailVerifiedAt" IS NOT NULL AS verified,
-			u."onboardingCompletedAt" IS NOT NULL AS onboarded
+			c."onboardingCompletedAt" IS NOT NULL AS onboarded
 		FROM users u
-		LEFT JOIN companies c ON c.id = u."companyId"
-		LEFT JOIN company_subscriptions s ON s."companyId" = u."companyId"
+		${OWNED_COMPANY}
+		LEFT JOIN company_subscriptions s ON s."companyId" = c.id
 		ORDER BY u."createdAt" DESC`
 	);
 	const now = new Date();
@@ -62,11 +63,11 @@ export async function listAudience() {
 export async function getRecipientsByIds(ids) {
 	if (ids.length === 0) return [];
 	const rows = await query(
-		`SELECT u.id, u.email, u."firstName", u."lastName", u."companyId", c."companyName",
+		`SELECT u.id, u.email, u."firstName", u."lastName", c.id AS "companyId", c."companyName",
 			u."marketingConsentAt" IS NOT NULL AS marketing,
 			u."emailVerifiedAt" IS NOT NULL AS verified
 		FROM users u
-		LEFT JOIN companies c ON c.id = u."companyId"
+		${OWNED_COMPANY}
 		WHERE u.id = ANY($1::text[])
 		ORDER BY u."createdAt"`,
 		[ids]

@@ -10,10 +10,16 @@
  */
 
 /** Tabellen, die nur Hashes und Secrets enthalten. */
-export const BLOCKED_TABLES = ['user_tokens', 'two_factor_backup_codes'];
+export const BLOCKED_TABLES = ['user_tokens', 'two_factor_backup_codes', 'mcp_tokens'];
 
 /** Spalten, die nie ausgegeben werden. */
-export const SECRET_COLUMNS = ['passwordHash', 'twoFactorSecret', 'tokenHash', 'codeHash'];
+export const SECRET_COLUMNS = [
+	'passwordHash',
+	'passwordEncrypted',
+	'twoFactorSecret',
+	'tokenHash',
+	'codeHash'
+];
 
 export const DEFAULT_ROW_LIMIT = 200;
 export const MAX_ROW_LIMIT = 1000;

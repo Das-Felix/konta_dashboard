@@ -3,7 +3,7 @@
  */
 
 import { query, queryOne, viennaDayStart } from '#lib/server/db.js';
-import { dailySeries } from './shared.js';
+import { OWNER_OF_COMPANY, dailySeries } from './shared.js';
 
 /**
  * Funktionen und wie viele Unternehmen sie mindestens einmal genutzt haben.
@@ -12,7 +12,7 @@ import { dailySeries } from './shared.js';
 export async function getFeatureAdoption() {
 	const row = await queryOne(
 		`WITH base AS (
-			SELECT DISTINCT u."companyId" AS id FROM users u WHERE u."onboardingCompletedAt" IS NOT NULL
+			SELECT id FROM companies WHERE "onboardingCompletedAt" IS NOT NULL
 		)
 		SELECT
 			count(*) AS companies,
@@ -25,7 +25,12 @@ export async function getFeatureAdoption() {
 			count(*) FILTER (WHERE EXISTS (SELECT 1 FROM assets i WHERE i."companyId" = base.id)) AS assets,
 			count(*) FILTER (WHERE EXISTS (SELECT 1 FROM vehicles i WHERE i."companyId" = base.id)) AS vehicles,
 			count(*) FILTER (WHERE EXISTS (SELECT 1 FROM issued_invoices i WHERE i."companyId" = base.id AND i."eInvoiceEnabled")) AS einvoice,
-			count(*) FILTER (WHERE EXISTS (SELECT 1 FROM company_smtp_settings i WHERE i."companyId" = base.id)) AS smtp
+			count(*) FILTER (WHERE EXISTS (SELECT 1 FROM company_smtp_settings i WHERE i."companyId" = base.id)) AS smtp,
+			count(*) FILTER (WHERE EXISTS (SELECT 1 FROM mail_import_accounts i WHERE i."companyId" = base.id AND i."disconnectedAt" IS NULL)) AS mail_import,
+			count(*) FILTER (WHERE EXISTS (SELECT 1 FROM bank_accounts i WHERE i."companyId" = base.id)) AS banking,
+			count(*) FILTER (WHERE EXISTS (SELECT 1 FROM custom_categories i WHERE i."companyId" = base.id)) AS categories,
+			count(*) FILTER (WHERE EXISTS (SELECT 1 FROM company_memberships i WHERE i."companyId" = base.id AND i.role <> 'OWNER')) AS team,
+			count(*) FILTER (WHERE EXISTS (SELECT 1 FROM mcp_connections i WHERE i."companyId" = base.id AND i."revokedAt" IS NULL)) AS mcp
 		FROM base`
 	);
 	const companies = row?.companies ?? 0;
@@ -39,7 +44,12 @@ export async function getFeatureAdoption() {
 		['assets', 'Anlagen'],
 		['vehicles', 'Fahrtenbuch'],
 		['einvoice', 'E-Rechnung'],
-		['smtp', 'Eigener Mailversand']
+		['smtp', 'Eigener Mailversand'],
+		['mail_import', 'Belegimport per Mail'],
+		['banking', 'Bankkonten'],
+		['categories', 'Eigene Kategorien'],
+		['team', 'Weitere Personen'],
+		['mcp', 'Konta MCP']
 	];
 	return {
 		companies,
@@ -113,7 +123,7 @@ export async function getExtractionHealth(days) {
 				u.id AS "userId", u."firstName", u."lastName", c."companyName"
 			FROM invoices i
 			JOIN companies c ON c.id = i."companyId"
-			JOIN LATERAL (SELECT * FROM users WHERE "companyId" = c.id ORDER BY "createdAt" LIMIT 1) u ON TRUE
+			${OWNER_OF_COMPANY}
 			WHERE i."extractionState" = 'FAILED'
 				AND i."createdAt" >= ${viennaDayStart(0)} - ($1::int - 1) * interval '1 day'
 			ORDER BY i."createdAt" DESC LIMIT 10`,
@@ -153,7 +163,7 @@ export async function getBackgroundHealth(days) {
 			FROM recurring_invoice_runs r
 			JOIN recurring_invoices ri ON ri.id = r."recurringInvoiceId"
 			JOIN companies c ON c.id = ri."companyId"
-			JOIN LATERAL (SELECT * FROM users WHERE "companyId" = c.id ORDER BY "createdAt" LIMIT 1) u ON TRUE
+			${OWNER_OF_COMPANY}
 			WHERE r.status = 'FAILED' AND r."createdAt" >= ${viennaDayStart(0)} - ($1::int - 1) * interval '1 day'
 			ORDER BY r."scheduledFor" DESC LIMIT 10`,
 			[days]

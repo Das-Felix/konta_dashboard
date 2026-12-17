@@ -4,25 +4,37 @@
 
 import { query, queryOne } from '#lib/server/db.js';
 import { getUserEmails } from './emails.js';
-import { compedSql, statusSql } from './shared.js';
+import {
+	OTHER_COMPANIES,
+	OWNED_COMPANY,
+	compedSql,
+	statusSql,
+	trialExpiredSql,
+	trialingSql
+} from './shared.js';
 
 export const PAGE_SIZE = 25;
 
 /**
- * Filter der Nutzerliste. Schlüssel = URL-Wert.
+ * Filter der Nutzerliste. Schlüssel = URL-Wert. Abo und Onboarding beziehen
+ * sich auf das eigene Unternehmen des Logins.
  *
  * @type {Record<string, { label: string, where: string }>}
  */
 export const USER_FILTERS = {
 	alle: { label: 'Alle', where: 'TRUE' },
-	test: { label: 'Im Test', where: `s.status = 'TRIALING'` },
+	test: { label: 'Im Test', where: trialingSql('s') },
 	zahlend: { label: 'Zahlend', where: `s.status = 'ACTIVE' AND NOT ${compedSql('s')}` },
 	freigeschaltet: { label: 'Freigeschaltet', where: compedSql('s') },
 	zahlung_offen: { label: 'Zahlung offen', where: `s.status = 'PAST_DUE'` },
-	abgelaufen: { label: 'Test abgelaufen', where: `s.status = 'TRIAL_EXPIRED'` },
+	abgelaufen: { label: 'Test abgelaufen', where: trialExpiredSql('s') },
 	gekuendigt: { label: 'Gekündigt', where: `s.status = 'CANCELED'` },
-	onboarding: { label: 'Onboarding offen', where: `u."onboardingCompletedAt" IS NULL` },
-	unbestaetigt: { label: 'E-Mail offen', where: `u."emailVerifiedAt" IS NULL` }
+	onboarding: {
+		label: 'Onboarding offen',
+		where: `c.id IS NOT NULL AND c."onboardingCompletedAt" IS NULL`
+	},
+	unbestaetigt: { label: 'E-Mail offen', where: `u."emailVerifiedAt" IS NULL` },
+	ohne_unternehmen: { label: 'Ohne eigenes Unternehmen', where: `c.id IS NULL` }
 };
 
 /** @type {Record<string, { label: string, orderBy: string }>} */
@@ -41,11 +53,13 @@ export const USER_SORTS = {
  * @property {string} email
  * @property {Date} createdAt
  * @property {Date | null} emailVerifiedAt
+ * @property {boolean} twoFactorEnabled
+ * @property {string | null} companyId Eigenes Unternehmen, `null` ohne.
  * @property {Date | null} onboardingCompletedAt
  * @property {string | null} onboardingStep
- * @property {boolean} twoFactorEnabled
  * @property {string | null} companyName
- * @property {string} vatMode
+ * @property {string | null} vatMode
+ * @property {number} otherCompanies Anzahl fremder Unternehmen.
  * @property {string | null} plan
  * @property {string | null} status
  * @property {Date | null} trialEndsAt
@@ -63,20 +77,25 @@ export async function listUsers({ search, filter, sort, page }) {
 	const orderBy = (USER_SORTS[sort] ?? USER_SORTS.neu).orderBy;
 	const term = search.trim();
 	const searchWhere = term
-		? `(u.email ILIKE $1 OR u."firstName" || ' ' || u."lastName" ILIKE $1 OR c."companyName" ILIKE $1 OR u.id = $2 OR c.id = $2 OR u.phone ILIKE $1)`
+		? `(u.email ILIKE $1 OR u."firstName" || ' ' || u."lastName" ILIKE $1 OR u.id = $2 OR u.phone ILIKE $1
+			OR EXISTS (
+				SELECT 1 FROM company_memberships sm JOIN companies sc ON sc.id = sm."companyId"
+				WHERE sm."userId" = u.id AND (sc."companyName" ILIKE $1 OR sc.id = $2)
+			))`
 		: `($1::text IS NULL AND $2::text IS NULL)`;
 	const like = term ? `%${term.replace(/[%_\\]/g, (char) => `\\${char}`)}%` : null;
 	const exact = term || null;
 
 	const base = `FROM users u
-		JOIN companies c ON c.id = u."companyId"
+		${OWNED_COMPANY}
 		LEFT JOIN company_subscriptions s ON s."companyId" = c.id`;
 
 	const [rows, countRow] = await Promise.all([
 		query(
 			`SELECT u.id, u."firstName", u."lastName", u.email, u."createdAt", u."emailVerifiedAt",
-				u."onboardingCompletedAt", u."onboardingStep", u."twoFactorEnabled",
+				u."twoFactorEnabled", c.id AS "companyId", c."onboardingCompletedAt", c."onboardingStep",
 				c."companyName", c."vatMode", s.plan, ${statusSql('s')} AS status, s."trialEndsAt",
+				${OTHER_COMPANIES},
 				activity.last_active,
 				(SELECT count(*) FROM invoices i WHERE i."companyId" = c.id AND i.source IN ('UPLOADED', 'MANUAL')) AS receipts,
 				(SELECT count(*) FROM issued_invoices ii WHERE ii."companyId" = c.id AND ii.status = 'ISSUED') AS invoices
@@ -116,16 +135,19 @@ export async function listUsers({ search, filter, sort, page }) {
 }
 
 /**
- * Alles, was die Datenbank über einen Nutzer weiß.
+ * Alles, was die Datenbank über einen Nutzer weiß. Unternehmen, Abo,
+ * Onboarding und Zähler gehören zum eigenen Unternehmen des Logins (alles
+ * `null` bzw. 0 ohne eigenes), `memberships` sind die fremden Unternehmen.
  *
  * @param {string} userId
  */
 export async function getUserDetail(userId) {
 	const user = await queryOne(
 		`SELECT u.id, u.email, u."firstName", u."lastName", u.phone, u."createdAt", u."updatedAt",
-			u."emailVerifiedAt", u."companyId", u."companyRole", u."onboardingStep",
-			u."onboardingCompletedAt", u."termsAcceptedAt", u."marketingConsentAt",
+			u."emailVerifiedAt", u."termsAcceptedAt", u."marketingConsentAt",
+			u."trialStartedAt",
 			u."guideDismissedAt", u."guideCompletedAt", u."twoFactorEnabled", u."twoFactorEnabledAt",
+			c.id AS "companyId", c."onboardingStep", c."onboardingCompletedAt",
 			c."companyName", c."companyType", c.street, c."postalCode", c.city, c.country,
 			c."taxNumber", c."vatId", c.email AS "companyEmail", c."vatMode", c."uvaPeriod",
 			c."uvaTaxPointMethod", c.iban, c."featureFlags"::text[] AS "featureFlags", c."extractionModel",
@@ -137,7 +159,7 @@ export async function getUserDetail(userId) {
 			sv."currentToolOther",
 			ns."emailEnabled" AS "notificationEmailEnabled"
 		FROM users u
-		JOIN companies c ON c.id = u."companyId"
+		${OWNED_COMPANY}
 		LEFT JOIN company_subscriptions s ON s."companyId" = c.id
 		LEFT JOIN onboarding_surveys sv ON sv."userId" = u.id
 		LEFT JOIN user_notification_settings ns ON ns."userId" = u.id
@@ -146,11 +168,15 @@ export async function getUserDetail(userId) {
 	);
 	if (!user) return null;
 
+	/** @type {string | null} */
 	const companyId = user.companyId;
 
 	const [
 		counts,
 		teammates,
+		memberships,
+		invitations,
+		connections,
 		guide,
 		sessions,
 		logins,
@@ -182,9 +208,40 @@ export async function getUserDetail(userId) {
 			[companyId]
 		),
 		query(
-			`SELECT id, "firstName", "lastName", email, "companyRole", "createdAt"
-			FROM users WHERE "companyId" = $1 AND id <> $2 ORDER BY "createdAt"`,
+			`SELECT u.id, u."firstName", u."lastName", u.email, m.role, m.permissions, m."createdAt"
+			FROM company_memberships m JOIN users u ON u.id = m."userId"
+			WHERE m."companyId" = $1 AND m."userId" <> $2 ORDER BY m."createdAt"`,
 			[companyId, userId]
+		),
+		query(
+			`SELECT m."companyId", m.role, m.permissions, m."createdAt", c."companyName",
+				o.id AS "ownerId", o."firstName" AS "ownerFirstName", o."lastName" AS "ownerLastName"
+			FROM company_memberships m
+			JOIN companies c ON c.id = m."companyId"
+			LEFT JOIN company_memberships om ON om."companyId" = c.id AND om.role = 'OWNER'
+			LEFT JOIN users o ON o.id = om."userId"
+			WHERE m."userId" = $1 AND m.role <> 'OWNER'
+			ORDER BY m."createdAt"`,
+			[userId]
+		),
+		// Offene Einladungen, auch abgelaufene: die sieht der Inhaber in der App
+		// weiter und kann sie erneut schicken.
+		query(
+			`SELECT id, email, permissions, "expiresAt", "createdAt",
+				"expiresAt" <= now() AT TIME ZONE 'UTC' AS expired
+			FROM company_invitations
+			WHERE "companyId" = $1 AND "acceptedAt" IS NULL AND "revokedAt" IS NULL
+			ORDER BY "createdAt" DESC`,
+			[companyId]
+		),
+		queryOne(
+			`SELECT
+				(SELECT count(*) FROM bank_accounts WHERE "companyId" = $1) AS bank_accounts,
+				(SELECT count(*) FROM mail_import_accounts WHERE "companyId" = $1 AND "disconnectedAt" IS NULL) AS mail_imports,
+				(SELECT count(*) FROM mail_import_accounts WHERE "companyId" = $1 AND "disconnectedAt" IS NULL AND status <> 'ACTIVE') AS mail_imports_failing,
+				(SELECT count(*) FROM mcp_connections WHERE "companyId" = $1 AND "revokedAt" IS NULL) AS mcp_connections,
+				(SELECT max("lastUsedAt") FROM mcp_connections WHERE "companyId" = $1 AND "revokedAt" IS NULL) AS mcp_last_used`,
+			[companyId]
 		),
 		query(`SELECT step, state, "updatedAt" FROM user_guide_progress WHERE "userId" = $1`, [userId]),
 		query(
@@ -198,16 +255,19 @@ export async function getUserDetail(userId) {
 			ORDER BY "createdAt" DESC LIMIT 100`,
 			[userId, user.email]
 		),
+		// Alles im eigenen Unternehmen (auch von anderen Personen und vom
+		// System) und alles, was der Login in fremden Unternehmen getan hat.
 		query(
 			`SELECT l.id, l."entityType", l."entityId", l.action, l.summary, l.changes, l.metadata,
-				l."actorType", l."createdAt", l."userId",
+				l."actorType", l."actorName", l."createdAt", l."userId", l."companyId", lc."companyName",
 				au."firstName" AS "actorFirstName", au."lastName" AS "actorLastName"
 			FROM company_audit_logs l
+			JOIN companies lc ON lc.id = l."companyId"
 			LEFT JOIN users au ON au.id = l."userId"
-			WHERE l."companyId" = $1
+			WHERE l."companyId" = $1 OR l."userId" = $2
 			ORDER BY l."createdAt" DESC
 			LIMIT 300`,
-			[companyId]
+			[companyId, userId]
 		),
 		query(
 			`SELECT id, category, type, title, body, href, "readAt", "emailSentAt", "emailError", "createdAt"
@@ -244,6 +304,9 @@ export async function getUserDetail(userId) {
 		user,
 		counts: counts ?? {},
 		teammates,
+		memberships,
+		invitations,
+		connections: connections ?? {},
 		guide,
 		sessions,
 		logins,
@@ -268,7 +331,7 @@ export async function getUserNames(ids) {
 	if (unique.length === 0) return new Map();
 	const rows = await query(
 		`SELECT u.id, u."firstName", u."lastName", u.email, c."companyName"
-		FROM users u JOIN companies c ON c.id = u."companyId"
+		FROM users u ${OWNED_COMPANY}
 		WHERE u.id = ANY($1::text[])`,
 		[unique]
 	);

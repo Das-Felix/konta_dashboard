@@ -4,7 +4,7 @@
 	 * Nutzer und Unternehmen.
 	 */
 	import { resolve } from '$app/paths';
-	import { actionLabel, entityTypeLabel } from '#lib/labels.js';
+	import { actionLabel, auditActor, entityTypeLabel } from '#lib/labels.js';
 	import { formatRelative, formatDateTime } from '#lib/format.js';
 
 	/**
@@ -18,12 +18,11 @@
 {:else}
 	<ul class="m-0 list-none divide-y divide-ink-100 p-0">
 		{#each rows as row (row.id)}
-			{@const personId = row.userId ?? row.ownerId}
-			{@const person = row.userId
-				? [row.firstName, row.lastName].filter(Boolean).join(' ')
-				: row.actorType === 'SYSTEM'
-					? 'System'
-					: 'Unbekannt'}
+			{@const personId = row.userId ?? (row.actorName ? null : row.ownerId)}
+			{@const actor = auditActor({
+				...row,
+				name: [row.firstName, row.lastName].filter(Boolean).join(' ')
+			})}
 			<li class="flex items-start gap-3 py-3 first:pt-0 last:pb-0">
 				<span
 					class="mt-1.5 size-2 shrink-0 rounded-full {String(row.action).includes('failed')
@@ -42,11 +41,12 @@
 						{#if personId}
 							<a
 								href={resolve('/(admin)/nutzer/[id]', { id: personId })}
-								class="text-ink-700 hover:text-violet-700">{person}</a
+								class="text-ink-700 hover:text-violet-700">{actor.name}</a
 							>
 						{:else}
-							{person}
+							{actor.name}
 						{/if}
+						{#if actor.via}{actor.via}{/if}
 						{#if showCompany && row.companyName}· {row.companyName}{/if}
 						· {entityTypeLabel(row.entityType)}
 					</p>

@@ -10,6 +10,7 @@
 
 import {
 	actionLabel,
+	auditActor,
 	EMAIL_STATUS,
 	emailTypeLabel,
 	entityTypeLabel,
@@ -86,9 +87,13 @@ export function parseAuditChanges(changes) {
 }
 
 /**
+ * Onboarding und Test gehören zum eigenen Unternehmen (`companyId`), ohne
+ * eigenes Unternehmen sind sie `null`.
+ *
  * @typedef {Object} TimelineUser
  * @property {Date} createdAt
  * @property {Date | null} emailVerifiedAt
+ * @property {string | null} [companyId]
  * @property {Date | null} onboardingCompletedAt
  * @property {Date | null} [twoFactorEnabledAt]
  * @property {Date | null} [guideCompletedAt]
@@ -181,11 +186,15 @@ export function buildTimeline({
 	}
 
 	for (const entry of audit) {
-		const actor = entry.userId
-			? [entry.actorFirstName, entry.actorLastName].filter(Boolean).join(' ')
-			: entry.actorType === 'SYSTEM'
-				? 'System'
-				: 'Unbekannt';
+		const actor = auditActor({
+			...entry,
+			name: [entry.actorFirstName, entry.actorLastName].filter(Boolean).join(' ')
+		});
+		// Einträge aus fremden Unternehmen nennen das Unternehmen.
+		const otherCompany =
+			entry.companyId && entry.companyId !== user.companyId
+				? (entry.companyName ?? 'anderes Unternehmen')
+				: null;
 		const failed = String(entry.action).includes('failed');
 		push({
 			id: `protokoll-${entry.id}`,
@@ -200,9 +209,12 @@ export function buildTimeline({
 					? 'neutral'
 					: 'soft',
 			changes: parseAuditChanges(entry.changes),
-			meta: [entityTypeLabel(entry.entityType), actionLabel(entry.action), actor].filter(
-				/** @returns {value is string} */ (value) => Boolean(value)
-			)
+			meta: [
+				entityTypeLabel(entry.entityType),
+				actionLabel(entry.action),
+				actor.via ? `${actor.name} ${actor.via}` : actor.name,
+				otherCompany
+			].filter(/** @returns {value is string} */ (value) => Boolean(value))
 		});
 	}
 

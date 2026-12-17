@@ -18,11 +18,12 @@ export const ACTIVITY_PAGE_SIZE = 50;
  * @property {string} actorType
  * @property {Date} createdAt
  * @property {string | null} userId
+ * @property {string | null} actorName Name beim Schreiben, bleibt nach Löschen des Logins.
  * @property {string | null} firstName
  * @property {string | null} lastName
  * @property {string} companyId
  * @property {string | null} companyName
- * @property {string | null} ownerId Ältester Nutzer des Unternehmens (für Systemeinträge).
+ * @property {string | null} ownerId Inhaber des Unternehmens (für Systemeinträge).
  * @property {string | null} ownerFirstName
  * @property {string | null} ownerLastName
  */
@@ -41,13 +42,14 @@ export async function getAuditFeed({
 	const [rows, count] = await Promise.all([
 		query(
 			`SELECT l.id, l."entityType", l."entityId", l.action, l.summary, l.changes, l.metadata,
-				l."actorType", l."createdAt", l."userId", l."companyId",
+				l."actorType", l."actorName", l."createdAt", l."userId", l."companyId",
 				u."firstName", u."lastName", c."companyName",
 				owner.id AS "ownerId", owner."firstName" AS "ownerFirstName", owner."lastName" AS "ownerLastName"
 			FROM company_audit_logs l
 			LEFT JOIN users u ON u.id = l."userId"
 			JOIN companies c ON c.id = l."companyId"
-			LEFT JOIN LATERAL (SELECT id, "firstName", "lastName" FROM users WHERE "companyId" = c.id ORDER BY "createdAt" LIMIT 1) owner ON TRUE
+			LEFT JOIN company_memberships om ON om."companyId" = c.id AND om.role = 'OWNER'
+			LEFT JOIN users owner ON owner.id = om."userId"
 			WHERE ${where}
 			ORDER BY l."createdAt" DESC
 			LIMIT $3 OFFSET $4`,

@@ -14,6 +14,20 @@ Internes Dashboard für Konta (siehe README). Liest die Datenbank der Konta-App
   (Prisma-Default), Tabellen per `@@map` (siehe `konta_app/prisma/schema.prisma`).
   Zeitstempel sind UTC ohne Zone; Tagesgrenzen über `viennaDate()` /
   `viennaDayStart()` aus `src/lib/server/db.js`.
+- **Unternehmen und Logins**: `users` sind Logins, verbunden über
+  `company_memberships` (genau ein `OWNER` pro Unternehmen, sonst `MEMBER` mit
+  `permissions`). Ein Login kann auch nur fremden Unternehmen angehören.
+  Onboarding und Feature-Flags stehen auf `companies`, Abo und Funnel zählen
+  pro Unternehmen, Nutzer pro Login. Joins über `OWNER_OF_COMPANY` /
+  `OWNED_COMPANY` aus `queries/shared.js`, nie mehrere Mitgliedschaften
+  ungefiltert joinen (zählt doppelt).
+- **Aktive Nutzer**: DAU, WAU und MAU nur über `getActiveUsers()` bzw.
+  `getDatabaseActivity()` + `withOpenPanel()` aus `queries/active-users.js`
+  (Datenbank und OpenPanel pro Person und Tag zusammen). Nie aus
+  `ACTIVITY_SOURCE` allein, das zählt frühere Tage zu niedrig.
+- **Testphase**: die App lässt abgelaufene Tests auf `TRIALING` stehen. Nie
+  `status = 'TRIALING'` abfragen, sondern `trialingSql()`, `trialExpiredSql()`
+  oder `statusSql()`.
 - **Verwaltung** (`/verwaltung`): einzige Ausnahme vom Nur-Lesen. Geschrieben
   wird nur in `src/lib/server/manage/operations.js` über
   `withWriteTransaction()` (eigene Rolle, eigene Verbindung pro Änderung,
@@ -40,7 +54,10 @@ Internes Dashboard für Konta (siehe README). Liest die Datenbank der Konta-App
   `konta_app/AGENTS.md` (Abschnitte Design und Copywriting): nur
   `green`/`violet`/`ink`-Töne, Karten mit `border-ink/7` + `shadow-card`,
   `.text-label` für Eyebrows und Tabellenköpfe, Segmented Controls statt Pillen,
-  Diagramm-Reihenfolge `ink` → `violet-700` → `green` → `ink-400` → `ink-200`.
+  Diagramm-Reihenfolge `ink` → `violet-700` → `green` → `ink-400` → `ink-200`;
+  nur das Hauptdiagramm der Übersicht ist grün, wie in der App. Große Zahlen
+  über `FloatInNumber`, Veränderungen über `TrendChip`, Karten der Übersicht in
+  `src/lib/components/dashboard/` (Vorbild: gleicher Ordner in der App).
   Du-Form, österreichisches Deutsch, keine Gedankenstriche, nie „KI“.
 - **MCP**: `/mcp` (`src/routes/mcp/+server.js`) gibt Claude per `MCP_API_KEY`
   dieselben Daten wie das Dashboard. Tools in `src/lib/server/mcp/server.js`

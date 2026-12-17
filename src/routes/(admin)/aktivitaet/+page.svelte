@@ -10,7 +10,14 @@
 	import { CARD_CLASS } from '#lib/components/ui/card.js';
 	import { parseAuditChanges } from '#lib/timeline.js';
 	import { formatDateTime, formatNumber, formatRelative } from '#lib/format.js';
-	import { LOGIN_RESULT, actionLabel, entityTypeLabel } from '#lib/labels.js';
+	import {
+		ACTOR_TYPE_LABELS,
+		LOGIN_RESULT,
+		actionLabel,
+		auditActor,
+		entityTypeLabel,
+		labelOf
+	} from '#lib/labels.js';
 
 	/** @type {import('./$types').PageProps} */
 	let { data } = $props();
@@ -51,12 +58,11 @@
 	}
 
 	const actorOptions = $derived(
-		[
-			['', 'Alle'],
-			['USER', 'Nutzer'],
-			['SYSTEM', 'System'],
-			['UNKNOWN', 'Unbekannt']
-		].map(([value, label]) => ({ value, label, href: hrefWith({ akteur: value }) }))
+		[['', 'Alle'], ...Object.entries(ACTOR_TYPE_LABELS)].map(([value, label]) => ({
+			value,
+			label,
+			href: hrefWith({ akteur: value })
+		}))
 	);
 </script>
 
@@ -93,7 +99,11 @@
 			<ul class="m-0 list-none p-0">
 				{#each data.rows as row (row.id)}
 					{@const changes = parseAuditChanges(row.changes)}
-					{@const personId = row.userId ?? row.ownerId}
+					{@const actor = auditActor({
+						...row,
+						name: [row.firstName, row.lastName].filter(Boolean).join(' ')
+					})}
+					{@const personId = row.userId ?? (row.actorName ? null : row.ownerId)}
 					<li class="border-b border-ink/7 px-5 py-3.5 last:border-b-0">
 						<div class="flex items-start justify-between gap-4">
 							<div class="min-w-0">
@@ -112,10 +122,13 @@
 											class="font-medium text-ink-700 hover:text-violet-700"
 										>
 											{row.userId
-												? `${row.firstName ?? ''} ${row.lastName ?? ''}`.trim()
+												? actor.name
 												: `System für ${row.ownerFirstName ?? ''} ${row.ownerLastName ?? ''}`.trim()}
 										</a>
+									{:else if row.actorName}
+										<span class="font-medium text-ink-700">{row.actorName}</span>
 									{/if}
+									{#if actor.via}{actor.via}{/if}
 									{#if row.companyName}· {row.companyName}{/if}
 									· {entityTypeLabel(row.entityType)} · {actionLabel(row.action)}
 								</p>
@@ -126,8 +139,9 @@
 									datetime={new Date(row.createdAt).toISOString()}
 									>{formatDateTime(row.createdAt)}</time
 								>
-								{#if row.actorType !== 'USER'}<Badge tone="neutral"
-										>{row.actorType === 'SYSTEM' ? 'System' : 'Unbekannt'}</Badge
+								{#if row.actorType !== 'USER'}<Badge
+										tone={row.actorType === 'AGENT' ? 'soft' : 'neutral'}
+										>{labelOf(ACTOR_TYPE_LABELS, row.actorType)}</Badge
 									>{/if}
 							</span>
 						</div>

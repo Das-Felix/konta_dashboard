@@ -18,6 +18,9 @@
 import pg from 'pg';
 import { hash } from '@node-rs/argon2';
 
+// Zeitstempel der App sind UTC ohne Zone; pg schriebe Date-Werte sonst in Ortszeit.
+pg.defaults.parseInputDatesAsUTC = true;
+
 const url = process.env.DATABASE_URL;
 if (!url) {
 	console.error('DATABASE_URL fehlt.');
@@ -190,6 +193,8 @@ const UA = [
 const rows = {
 	companies: [],
 	users: [],
+	company_memberships: [],
+	company_invitations: [],
 	company_subscriptions: [],
 	onboarding_surveys: [],
 	user_guide_progress: [],
@@ -202,6 +207,10 @@ const rows = {
 	recurring_invoices: [],
 	recurring_invoice_runs: [],
 	vehicles: [],
+	bank_accounts: [],
+	mail_import_accounts: [],
+	mcp_clients: [],
+	mcp_connections: [],
 	company_audit_logs: [],
 	notifications: [],
 	email_logs: []
@@ -227,11 +236,32 @@ function audit({ changes, metadata, actorType, ...entry }) {
 	rows.company_audit_logs.push({
 		id: id('log'),
 		...entry,
-		actorType: entry.userId ? 'USER' : (actorType ?? 'SYSTEM'),
+		actorType: actorType ?? (entry.userId ? 'USER' : 'SYSTEM'),
 		changes: changes ? JSON.stringify(changes) : null,
 		metadata: metadata ? JSON.stringify(metadata) : null
 	});
 }
+
+/** Berechtigungen wie `src/lib/access/permissions.js` der App. */
+const PERMISSION_SETS = [
+	['bookkeeping.write', 'documents.write', 'settings.business', 'notifications.receive'],
+	['bookkeeping.write'],
+	['documents.write', 'notifications.receive'],
+	[]
+];
+
+const mcpClientId = id('mcpc');
+rows.mcp_clients.push({
+	id: mcpClientId,
+	clientId: mcpClientId,
+	source: 'DCR',
+	name: 'Demo-Assistent',
+	redirectUris: []
+});
+
+/** Fertig eingerichtete Unternehmen, in die unten Mitglieder eingeladen werden. */
+/** @type {{ companyId: string, ownerId: string, createdAt: Date }[]} */
+const teams = [];
 
 const USER_COUNT = 186;
 for (let index = 0; index < USER_COUNT; index += 1) {
@@ -255,6 +285,10 @@ for (let index = 0; index < USER_COUNT; index += 1) {
 	const onboarded = isAdmin || (verified && chance(daysAgo === 0 ? 0.3 : 0.8));
 	const engaged = onboarded && chance(0.75);
 
+	const steps =
+		vatMode === 'REGELBESTEUERT'
+			? ['steuerstatus', 'uid', 'unternehmen', 'uva', 'fragen', 'bestaetigung', 'plan']
+			: ['steuerstatus', 'unternehmen', 'fragen', 'bestaetigung', 'plan'];
 	const companyId = id('co');
 	const userId = id('u');
 	rows.companies.push({
@@ -267,13 +301,13 @@ for (let index = 0; index < USER_COUNT; index += 1) {
 		city,
 		vatMode,
 		uvaPeriod: vatMode === 'REGELBESTEUERT' ? pick(['MONTHLY', 'QUARTERLY']) : null,
-		featureFlags: isAdmin ? ['BANKING', 'EXTRACTION_SETTINGS', 'ACCOUNT_ARCHIVE'] : []
+		featureFlags: isAdmin ? ['BANKING', 'EXTRACTION_SETTINGS', 'ACCOUNT_ARCHIVE', 'MCP'] : [],
+		onboardingStep: onboarded ? null : pick(steps.slice(0, -1)),
+		onboardingCompletedAt: onboarded
+			? past(new Date(createdAt.getTime() + between(5, 90) * 60_000))
+			: null
 	});
 
-	const steps =
-		vatMode === 'REGELBESTEUERT'
-			? ['steuerstatus', 'uid', 'unternehmen', 'uva', 'fragen', 'bestaetigung', 'plan']
-			: ['steuerstatus', 'unternehmen', 'fragen', 'bestaetigung', 'plan'];
 	rows.users.push({
 		id: userId,
 		email,
@@ -286,16 +320,12 @@ for (let index = 0; index < USER_COUNT; index += 1) {
 		firstName,
 		lastName,
 		phone: chance(0.7) ? `+43 6${between(50, 99)} ${between(100000, 9999999)}` : null,
-		companyId,
-		onboardingStep: onboarded ? null : pick(steps.slice(0, -1)),
-		onboardingCompletedAt: onboarded
-			? past(new Date(createdAt.getTime() + between(5, 90) * 60_000))
-			: null,
 		termsAcceptedAt: onboarded ? createdAt : null,
 		marketingConsentAt: chance(0.4) ? createdAt : null,
 		twoFactorEnabled: chance(0.15),
 		twoFactorEnabledAt: null
 	});
+	rows.company_memberships.push({ id: id('m'), userId, companyId, role: 'OWNER', createdAt });
 
 	if (onboarded || chance(0.5)) {
 		rows.onboarding_surveys.push({
@@ -310,10 +340,12 @@ for (let index = 0; index < USER_COUNT; index += 1) {
 	}
 
 	// Abo: 30 Tage Test, danach Konvertierung, Ablauf oder Kündigung.
-	const trialEndsAt = new Date(createdAt.getTime() + 30 * DAY);
+	// Der Test beginnt mit dem Ende des Onboardings, vorher ist `trialEndsAt`
+	// leer. Abgelaufene Tests bleiben in der App auf TRIALING stehen.
+	const trialEndsAt = onboarded ? new Date(createdAt.getTime() + 30 * DAY) : null;
 	let status = 'TRIALING';
-	if (trialEndsAt.getTime() < NOW) {
-		status = engaged && chance(0.55) ? 'ACTIVE' : chance(0.85) ? 'TRIAL_EXPIRED' : 'CANCELED';
+	if (trialEndsAt && trialEndsAt.getTime() < NOW) {
+		status = engaged && chance(0.55) ? 'ACTIVE' : chance(0.85) ? 'TRIALING' : 'CANCELED';
 		if (status === 'ACTIVE' && chance(0.06)) status = 'PAST_DUE';
 	} else if (engaged && chance(0.12)) {
 		status = 'ACTIVE';
@@ -432,7 +464,56 @@ for (let index = 0; index < USER_COUNT; index += 1) {
 		changes: { companyName: { from: null, to: 'Studio' }, city: { from: null, to: city } }
 	});
 
+	teams.push({ companyId, ownerId: userId, createdAt });
+
 	if (!engaged) continue;
+
+	// Bankkonto, Belegimport und Konta MCP.
+	if (chance(0.3)) {
+		rows.bank_accounts.push({
+			id: id('ba'),
+			companyId,
+			name: 'Geschäftskonto',
+			createdAt,
+			updatedAt: createdAt
+		});
+	}
+	if (chance(0.25)) {
+		const broken = chance(0.15);
+		rows.mail_import_accounts.push({
+			id: id('mi'),
+			companyId,
+			email: `belege@${lastName.toLowerCase()}.beispiel.at`,
+			host: 'imap.beispiel.at',
+			username: email,
+			passwordEncrypted: 'demo',
+			status: broken ? 'AUTH_FAILED' : 'ACTIVE',
+			lastError: broken ? 'Anmeldung abgelehnt' : null,
+			createdAt,
+			updatedAt: createdAt
+		});
+	}
+	if (isAdmin || chance(0.12)) {
+		const when = at(lastActiveDaysAgo);
+		rows.mcp_connections.push({
+			id: id('mcp'),
+			userId,
+			companyId,
+			clientId: mcpClientId,
+			lastUsedAt: when,
+			createdAt
+		});
+		audit({
+			companyId,
+			userId,
+			actorType: 'AGENT',
+			entityType: 'contact',
+			entityId: id('ct'),
+			action: 'create',
+			summary: 'Kontakt angelegt',
+			createdAt: when
+		});
+	}
 
 	// Kontakte.
 	/** @type {string[]} */
@@ -677,7 +758,8 @@ for (let index = 0; index < USER_COUNT; index += 1) {
 		rows.email_logs.push({
 			id: logId,
 			userId,
-			companyId,
+			// Sicherheitsmails gehören zum Login, nicht zu einem Unternehmen.
+			companyId: type.startsWith('security_') ? null : companyId,
 			toEmail: email,
 			type,
 			dedupeKey: `${type}:${logId}`,
@@ -707,7 +789,7 @@ for (let index = 0; index < USER_COUNT; index += 1) {
 		['trial_reminder_1d', 1],
 		['trial_expired', 0]
 	])) {
-		if (status === 'ACTIVE' && daysLeft < 7) continue;
+		if (!trialEndsAt || (status === 'ACTIVE' && daysLeft < 7)) continue;
 		mail(type, new Date(trialEndsAt.getTime() - daysLeft * DAY), { daysLeft });
 	}
 	if (chance(0.03)) mail('security_password_changed', at(between(0, daysAgo)));
@@ -728,6 +810,69 @@ for (let index = 0; index < USER_COUNT; index += 1) {
 			emailSentAt: when
 		});
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Teams: Mitglieder mit Berechtigungen, offene und abgelaufene Einladungen,
+// dazu Logins ohne eigenes Unternehmen.
+// ---------------------------------------------------------------------------
+for (const [index, team] of teams.entries()) {
+	const daysAgo = Math.floor((NOW - team.createdAt.getTime()) / DAY);
+	if (index > 0 && !chance(0.08)) continue;
+	const invitedAt = at(between(0, Math.max(0, daysAgo - 1)));
+	const firstName = pick(FIRST);
+	const lastName = pick(LAST);
+	const userId = id('u');
+	const permissions = pick(PERMISSION_SETS);
+	rows.users.push({
+		id: userId,
+		email: `team${index}@beispiel.at`,
+		passwordHash: userHash,
+		emailVerifiedAt: invitedAt,
+		createdAt: invitedAt,
+		updatedAt: invitedAt,
+		firstName,
+		lastName,
+		phone: null,
+		termsAcceptedAt: invitedAt,
+		marketingConsentAt: null,
+		twoFactorEnabled: false,
+		twoFactorEnabledAt: null
+	});
+	// Jedes zweite Mitglied ist zusätzlich in einem weiteren Unternehmen.
+	for (const target of chance(0.5) ? [team, teams[(index + 7) % teams.length]] : [team]) {
+		if (
+			rows.company_memberships.some((m) => m.userId === userId && m.companyId === target.companyId)
+		)
+			continue;
+		rows.company_memberships.push({
+			id: id('m'),
+			userId,
+			companyId: target.companyId,
+			role: 'MEMBER',
+			permissions,
+			createdAt: invitedAt
+		});
+		audit({
+			companyId: target.companyId,
+			userId,
+			entityType: 'invitation',
+			entityId: userId,
+			action: 'accept',
+			summary: `${firstName} ${lastName} ist dem Unternehmen beigetreten`,
+			createdAt: invitedAt
+		});
+	}
+	rows.company_invitations.push({
+		id: id('ci'),
+		companyId: team.companyId,
+		email: `einladung${index}@beispiel.at`,
+		permissions: pick(PERMISSION_SETS),
+		tokenHash: id('tok'),
+		invitedByUserId: team.ownerId,
+		expiresAt: new Date(NOW + (chance(0.5) ? 5 : -2) * DAY),
+		createdAt: new Date(NOW - 2 * DAY)
+	});
 }
 
 // ---------------------------------------------------------------------------
@@ -778,16 +923,19 @@ try {
 	await client.query('BEGIN');
 	// email_logs hängt mit SET NULL an users, also vorher selbst löschen.
 	await client.query(`DELETE FROM email_logs WHERE id LIKE 'demo_%'`);
-	// Kaskaden entfernen abhängige Zeilen (users hängen mit RESTRICT an companies).
+	// Kaskaden entfernen abhängige Zeilen, auch die Mitgliedschaften.
 	await client.query(`DELETE FROM login_attempts WHERE id LIKE 'demo_%'`);
 	await client.query(`DELETE FROM users WHERE id LIKE 'demo_%'`);
 	await client.query(`DELETE FROM companies WHERE id LIKE 'demo_%'`);
+	await client.query(`DELETE FROM mcp_clients WHERE id LIKE 'demo_%'`);
 
 	await insert(
 		'companies',
 		withDefaults(rows.companies, { uvaPeriod: null, companyName: null, featureFlags: [] })
 	);
 	await insert('users', withDefaults(rows.users, { twoFactorEnabled: false }));
+	await insert('company_memberships', withDefaults(rows.company_memberships, { permissions: [] }));
+	await insert('company_invitations', rows.company_invitations);
 	await insert(
 		'company_subscriptions',
 		withDefaults(rows.company_subscriptions, { cancelAtPeriodEnd: false })
@@ -814,6 +962,10 @@ try {
 		withDefaults(rows.recurring_invoice_runs, { error: null })
 	);
 	await insert('vehicles', rows.vehicles);
+	await insert('bank_accounts', rows.bank_accounts);
+	await insert('mail_import_accounts', rows.mail_import_accounts);
+	await insert('mcp_clients', rows.mcp_clients);
+	await insert('mcp_connections', rows.mcp_connections);
 	await insert(
 		'company_audit_logs',
 		withDefaults(rows.company_audit_logs, { changes: null, metadata: null })

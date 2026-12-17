@@ -4,7 +4,7 @@
 
 import { query, queryOne, viennaDayStart } from '#lib/server/db.js';
 import { monthlyRevenue } from '#lib/plans.js';
-import { compedSql, payingSql, statusSql } from './shared.js';
+import { OWNER_OF_COMPANY, compedSql, payingSql, statusSql } from './shared.js';
 
 /**
  * Status, Tarife und MRR.
@@ -65,9 +65,7 @@ export function getTrialsEndingSoon(days = 7) {
 			(SELECT max("createdAt") FROM company_audit_logs l WHERE l."companyId" = c.id) AS last_change
 		FROM company_subscriptions s
 		JOIN companies c ON c.id = s."companyId"
-		JOIN LATERAL (
-			SELECT * FROM users WHERE "companyId" = c.id ORDER BY "createdAt" LIMIT 1
-		) u ON TRUE
+		${OWNER_OF_COMPANY}
 		WHERE s.status = 'TRIALING'
 			AND s."trialEndsAt" >= now() AT TIME ZONE 'UTC'
 			AND s."trialEndsAt" < now() AT TIME ZONE 'UTC' + $1::int * interval '1 day'
@@ -85,9 +83,7 @@ export function getAtRiskSubscriptions() {
 			s."billingInterval", s."currentPeriodEnd", s."cancelAtPeriodEnd", s."stripeCustomerId"
 		FROM company_subscriptions s
 		JOIN companies c ON c.id = s."companyId"
-		JOIN LATERAL (
-			SELECT * FROM users WHERE "companyId" = c.id ORDER BY "createdAt" LIMIT 1
-		) u ON TRUE
+		${OWNER_OF_COMPANY}
 		WHERE s.status = 'PAST_DUE' OR (s.status = 'ACTIVE' AND s."cancelAtPeriodEnd")
 		ORDER BY s.status DESC, s."currentPeriodEnd"`
 	);
@@ -105,9 +101,7 @@ export async function getRecentConversions(days = 30) {
 			coalesce(s."stripeSyncedAt", s."updatedAt") AS converted_at
 		FROM company_subscriptions s
 		JOIN companies c ON c.id = s."companyId"
-		JOIN LATERAL (
-			SELECT * FROM users WHERE "companyId" = c.id ORDER BY "createdAt" LIMIT 1
-		) u ON TRUE
+		${OWNER_OF_COMPANY}
 		WHERE s.status = 'ACTIVE' AND NOT ${compedSql('s')}
 			AND coalesce(s."stripeSyncedAt", s."updatedAt") >= ${viennaDayStart(0)} - ($1::int - 1) * interval '1 day'
 		ORDER BY converted_at DESC

@@ -1,4 +1,4 @@
-import { getActiveUserSeries } from '#lib/server/queries/overview.js';
+import { getDatabaseActivity, withOpenPanel } from '#lib/server/queries/active-users.js';
 import {
 	getBackgroundHealth,
 	getExtractionHealth,
@@ -11,13 +11,22 @@ import { parseRange } from '#lib/server/queries/shared.js';
 /** @type {import('./$types').PageServerLoad} */
 export async function load({ url }) {
 	const range = parseRange(url, 30);
-	const [active, volume, adoption, topActions, extraction, background] = await Promise.all([
-		getActiveUserSeries(range),
+	const [activity, volume, adoption, topActions, extraction, background] = await Promise.all([
+		getDatabaseActivity(range),
 		getVolumeSeries(range),
 		getFeatureAdoption(),
 		getTopAuditActions(range),
 		getExtractionHealth(range),
 		getBackgroundHealth(range)
 	]);
-	return { range, active, volume, adoption, topActions, extraction, background };
+	return {
+		range,
+		// Kommt als Stream nach, sobald OpenPanel geantwortet hat.
+		active: withOpenPanel(activity),
+		volume,
+		adoption,
+		topActions,
+		extraction,
+		background
+	};
 }

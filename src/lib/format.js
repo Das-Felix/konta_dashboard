@@ -38,6 +38,15 @@ const MONTHS_SHORT = [
 ];
 
 const WEEKDAYS_SHORT = ['So', 'Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa'];
+const WEEKDAYS_LONG = [
+	'Sonntag',
+	'Montag',
+	'Dienstag',
+	'Mittwoch',
+	'Donnerstag',
+	'Freitag',
+	'Samstag'
+];
 
 const integerFormat = new Intl.NumberFormat('de-AT', { maximumFractionDigits: 0 });
 const decimalFormat = new Intl.NumberFormat('de-AT', {
@@ -63,6 +72,19 @@ function dotThousands(text) {
 export function formatNumber(value) {
 	if (value === null || value === undefined || !Number.isFinite(value)) return '—';
 	return dotThousands(integerFormat.format(value));
+}
+
+/**
+ * Durchschnitt: unter 10 mit einer Nachkommastelle (`3,9`), sonst gerundet.
+ *
+ * @param {number | null | undefined} value
+ * @returns {string}
+ */
+export function formatAverage(value) {
+	if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+	const rounded = Math.round(value * 10) / 10;
+	if (Math.abs(rounded) >= 10 || Number.isInteger(rounded)) return formatNumber(value);
+	return String(rounded).replace('.', ',');
 }
 
 /**
@@ -170,6 +192,29 @@ export function formatDateTime(value) {
 	if (!date) return '—';
 	const { hour, minute } = viennaParts(date);
 	return `${formatDateShort(date)}, ${hour}:${minute}`;
+}
+
+/**
+ * Datum mit Wochentag: `Donnerstag, 17. Dezember 2026`.
+ *
+ * @param {Date} date
+ * @returns {string}
+ */
+export function formatDateWithWeekday(date) {
+	return `${WEEKDAYS_LONG[viennaParts(date).weekday]}, ${formatDate(date)}`;
+}
+
+/**
+ * Begrüßung nach Wiener Uhrzeit, Grenzen wie `greetingFor` in der App.
+ *
+ * @param {Date} date
+ * @returns {string}
+ */
+export function greetingFor(date) {
+	const hour = Number(viennaParts(date).hour);
+	if (hour >= 4 && hour < 11) return 'Guten Morgen';
+	if (hour >= 11 && hour < 18) return 'Guten Tag';
+	return 'Guten Abend';
 }
 
 /**

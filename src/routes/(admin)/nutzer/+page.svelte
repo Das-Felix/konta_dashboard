@@ -11,7 +11,12 @@
 	import Pagination from '#lib/components/ui/Pagination.svelte';
 	import { CARD_CLASS } from '#lib/components/ui/card.js';
 	import { formatDateShort, formatNumber, formatRelative } from '#lib/format.js';
-	import { ONBOARDING_STEP_LABELS, VAT_MODE_LABELS, labelOf } from '#lib/labels.js';
+	import {
+		ONBOARDING_STEP_LABELS,
+		VAT_MODE_LABELS,
+		labelOf,
+		membershipSummary
+	} from '#lib/labels.js';
 
 	/** @type {import('./$types').PageProps} */
 	let { data } = $props();
@@ -140,16 +145,27 @@
 								/>
 							</td>
 							<td class="max-w-[200px] px-4 py-3">
-								<span class="block truncate text-ink">{row.companyName ?? '—'}</span>
-								<span class="block text-[12.5px] text-ink-500"
-									>{labelOf(VAT_MODE_LABELS, row.vatMode)}</span
-								>
+								{#if row.companyId}
+									<span class="block truncate text-ink">{row.companyName ?? '—'}</span>
+									<span class="block truncate text-[12.5px] text-ink-500"
+										>{labelOf(VAT_MODE_LABELS, row.vatMode)}{row.otherCompanies > 0
+											? ` · +${row.otherCompanies} weitere`
+											: ''}</span
+									>
+								{:else}
+									<span class="block truncate text-ink-500">Kein eigenes Unternehmen</span>
+									<span class="block truncate text-[12.5px] text-ink-500"
+										>{membershipSummary(row.otherCompanies) || 'Keine Unternehmen'}</span
+									>
+								{/if}
 							</td>
 							<td class="px-4 py-3"
 								><SubscriptionBadge status={row.status} plan={row.plan} showPlan /></td
 							>
 							<td class="px-4 py-3 whitespace-nowrap">
-								{#if row.onboardingCompletedAt}
+								{#if !row.companyId}
+									<span class="text-ink-500">—</span>
+								{:else if row.onboardingCompletedAt}
 									<span class="inline-flex items-center gap-1.5 text-ink-700">
 										Fertig
 										{#if row.twoFactorEnabled}
@@ -190,7 +206,9 @@
 						id={row.id}
 						firstName={row.firstName}
 						lastName={row.lastName}
-						secondary={row.companyName ?? row.email}
+						secondary={row.companyId
+							? (row.companyName ?? row.email)
+							: membershipSummary(row.otherCompanies) || row.email}
 					/>
 					<div class="flex flex-wrap items-center gap-x-3 gap-y-1 pl-11 text-[12.5px] text-ink-500">
 						<SubscriptionBadge status={row.status} />
