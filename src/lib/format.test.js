@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+	formatAverage,
 	changeRatio,
 	describeUserAgent,
 	formatChange,
@@ -11,6 +12,7 @@ import {
 	formatNumber,
 	formatPercent,
 	formatRelative,
+	greetingFor,
 	viennaDayKey
 } from './format.js';
 
@@ -55,5 +57,23 @@ describe('format', () => {
 			)
 		).toBe('Chrome · macOS');
 		expect(describeUserAgent(null)).toBe('Unbekanntes Gerät');
+	});
+
+	it('begrüßt nach Wiener Uhrzeit', () => {
+		expect(greetingFor(new Date('2026-08-31T02:00:00Z'))).toBe('Guten Morgen');
+		expect(greetingFor(new Date('2026-08-31T09:00:00Z'))).toBe('Guten Tag');
+		expect(greetingFor(new Date('2026-08-31T16:00:00Z'))).toBe('Guten Abend');
+		expect(greetingFor(new Date('2026-08-31T22:30:00Z'))).toBe('Guten Abend');
+	});
+});
+
+describe('formatAverage', () => {
+	it('zeigt kleine Werte mit einer Nachkommastelle, große gerundet', () => {
+		expect(formatAverage(3.94)).toBe('3,9');
+		expect(formatAverage(0.04)).toBe('0');
+		expect(formatAverage(4)).toBe('4');
+		expect(formatAverage(9.97)).toBe('10');
+		expect(formatAverage(1234.6)).toBe('1.235');
+		expect(formatAverage(null)).toBe('—');
 	});
 });

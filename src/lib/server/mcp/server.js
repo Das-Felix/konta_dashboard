@@ -12,12 +12,12 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { query, queryUntrusted } from '#lib/server/db.js';
 import {
-	getActiveUserSeries,
 	getFunnel,
 	getOverviewKpis,
 	getRecentSignups,
 	getSignupSeries
 } from '#lib/server/queries/overview.js';
+import { getActiveUsers } from '#lib/server/queries/active-users.js';
 import {
 	PAGE_SIZE,
 	USER_FILTERS,
@@ -89,10 +89,14 @@ const INSTRUCTIONS = `Lesezugriff auf Konta Admin, das interne Dashboard der Buc
 Datenquellen: die Datenbank der Konta-App (Postgres, nur lesend) und OpenPanel (Produkt-Analytics der App und der Landingpage).
 Regeln für Auswertungen:
 - Tage zählen nach Wiener Zeit. Zeitstempel kommen als ISO-Strings in UTC.
-- "Aktiv" heißt: Session-Aktivität, erfolgreicher Login oder ein Eintrag im Änderungsprotokoll im Zeitraum.
+- "Aktiv" heißt: Seitenaufruf in der App (OpenPanel), Session-Aktivität, erfolgreicher Login oder ein Eintrag im Änderungsprotokoll im Zeitraum. DAU, WAU und MAU (Tag, 7 und 30 Tage rollierend) immer aus "overview" oder "usage" nehmen, nicht per run_sql: Die Datenbank allein zählt frühere Tage zu niedrig, weil Sessions nur ihren letzten Zeitpunkt kennen.
 - Beträge (MRR) sind netto in Euro.
 - Abo-Status COMPED heißt: von Konta ohne Stripe freigeschaltet (Freunde, interne Teams). In der Datenbank status = 'ACTIVE' und dazu "lastSyncSource" = 'admin' (über Konta Admin) oder "stripeSubscriptionId" IS NULL (direkt in der Datenbank gesetzt). Zählt nie als zahlend oder zum MRR.
-- Ein Unternehmen (companies) hat ein Abo (company_subscriptions) und einen oder mehrere Nutzer (users).
+- Abo-Status TRIAL_EXPIRED heißt: Test vorbei, kein Abo. In der Datenbank bleibt der Status dabei meist 'TRIALING' und nur "trialEndsAt" liegt in der Vergangenheit; 'TRIALING' ohne "trialEndsAt" heißt, der Test hat noch nicht begonnen (Onboarding offen).
+- Ein Unternehmen (companies) hat ein Abo (company_subscriptions). Nutzer (users) sind Logins und hängen über company_memberships an Unternehmen: genau ein OWNER pro Unternehmen, ein Login ist OWNER höchstens eines Unternehmens, kann aber MEMBER in beliebig vielen sein oder in keinem. Ein MEMBER sieht alles und darf zusätzlich, was in permissions steht (bookkeeping.write, documents.write, settings.business, notifications.receive; leer = nur ansehen). Einladungen stehen in company_invitations (offen: "acceptedAt" und "revokedAt" leer).
+- Nutzer zählen ohne Doppelzählung (count(DISTINCT u.id)); Abo, Onboarding ("onboardingStep", "onboardingCompletedAt" auf companies) und Funnel zählen pro Unternehmen mit seinem OWNER.
+- Die Tools ordnen einem Nutzer sein eigenes Unternehmen (als OWNER) zu; fremde Unternehmen stehen bei get_user unter memberships.
+- Im Änderungsprotokoll (company_audit_logs) steht "actorType" = 'AGENT' für Änderungen über Konta MCP im Namen des Nutzers.
 - Die OpenPanel-profileId ist die Konta-User-ID.
 Für Fragen, die die festen Tools nicht abdecken: erst describe_schema, dann run_sql. Spaltennamen sind camelCase und brauchen Anführungszeichen (u."createdAt").`;
 
@@ -167,7 +171,7 @@ export function createMcpServer() {
 		{
 			title: 'Übersicht',
 			description:
-				'Kennzahlen wie auf der Startseite: Nutzer gesamt, Registrierungen heute, aktive Nutzer, MRR, Tagesreihen für Registrierungen und aktive Nutzer, Funnel (Registrierung bis Abo) für Konten aus dem Zeitraum und die neuesten Registrierungen.',
+				'Kennzahlen wie auf der Startseite: Nutzer gesamt, Registrierungen heute, MRR, aktive Nutzer (active: dau, wau, mau mit Vergleich, stickiness = Tagesschnitt/MAU, points als Verlauf pro Tag; complete = false heißt, OpenPanel fehlt und frühere Tage zählen zu niedrig), Tagesreihe der Registrierungen, Funnel (Registrierung bis Abo) für Unternehmen aus dem Zeitraum und die neuesten Registrierungen.',
 			inputSchema: { days: days(30) },
 			annotations: READ_ONLY
 		},
@@ -175,7 +179,7 @@ export function createMcpServer() {
 			const [kpis, signups, active, funnel, recentSignups] = await Promise.all([
 				getOverviewKpis(),
 				getSignupSeries(days),
-				getActiveUserSeries(days),
+				getActiveUsers(days),
 				getFunnel(days),
 				getRecentSignups(10)
 			]);
@@ -216,7 +220,7 @@ export function createMcpServer() {
 		{
 			title: 'Nutzer im Detail',
 			description:
-				'Alles zu einem Konto wie unter /nutzer/[id]: Stammdaten, Unternehmen, Abo, Umfrage, Zähler (Belege, Rechnungen, Kontakte, …), Teammitglieder, Leitfaden, Sessions, Logins, Änderungsprotokoll, Benachrichtigungen, fehlgeschlagene Belegerkennung und Dauerrechnungen, Mails und Aktivität pro Tag. Optional die OpenPanel-Ereignisse der letzten 90 Tage mit Zusammenfassung.',
+				'Alles zu einem Konto wie unter /nutzer/[id]: Stammdaten, Unternehmen, Abo, Umfrage, Zähler (Belege, Rechnungen, Kontakte, …) des eigenen Unternehmens, weitere Personen darin mit Berechtigungen (teammates), offene Einladungen (invitations), Bankkonten, Belegimport und Konta MCP (connections), Mitgliedschaften in fremden Unternehmen (memberships), Leitfaden, Sessions, Logins, Änderungsprotokoll, Benachrichtigungen, fehlgeschlagene Belegerkennung und Dauerrechnungen, Mails und Aktivität pro Tag. Optional die OpenPanel-Ereignisse der letzten 90 Tage mit Zusammenfassung.',
 			inputSchema: {
 				id: z.string().min(1).describe('User-ID (aus list_users).'),
 				include_events: z.boolean().default(false).describe('OpenPanel-Ereignisse mitliefern.'),
@@ -259,7 +263,7 @@ export function createMcpServer() {
 		{
 			title: 'Wachstum',
 			description:
-				'Wie /wachstum: Registrierungen pro Woche und pro Tag, Funnel, Akquise-Kanäle (leadSource) und bisher genutzte Tools (currentTool) aus der Onboarding-Umfrage, Steuerberatung ja/nein, Steuerstatus (vatMode), wo das Onboarding hängt, und Bindung nach Registrierungswoche (Anteil aktiver Konten in Woche 0, 1, 2, …).',
+				'Wie /wachstum: Registrierungen (neue Logins, auch eingeladene) pro Woche und pro Tag, Funnel, Akquise-Kanäle (leadSource) und bisher genutzte Tools (currentTool) aus der Onboarding-Umfrage der Inhaber neuer Unternehmen, Steuerberatung ja/nein, Steuerstatus (vatMode) neuer Unternehmen, wo das Onboarding hängt (Unternehmen), und Bindung nach Registrierungswoche (Anteil aktiver Logins in Woche 0, 1, 2, …).',
 			inputSchema: {
 				days: days(90),
 				weeks: z.number().int().min(1).max(52).default(16).describe('Wochen für die Wochenreihe.'),
@@ -329,13 +333,13 @@ export function createMcpServer() {
 		{
 			title: 'Nutzung',
 			description:
-				'Wie /nutzung: aktive Nutzer pro Tag, Belege und Rechnungen pro Tag, Funktionen im Einsatz (wie viele Unternehmen welche Funktion nutzen), häufigste Aktionen im Änderungsprotokoll, Belegerkennung (Fehler- und Korrekturquote) und Hintergrundjobs.',
+				'Wie /nutzung: aktive Nutzer (active: DAU, WAU, MAU wie bei overview), Belege und Rechnungen pro Tag, Funktionen im Einsatz (wie viele Unternehmen welche Funktion nutzen), häufigste Aktionen im Änderungsprotokoll, Belegerkennung (Fehler- und Korrekturquote) und Hintergrundjobs.',
 			inputSchema: { days: days(30) },
 			annotations: READ_ONLY
 		},
 		safe(async ({ days }) => {
 			const [active, volume, adoption, topActions, extraction, background] = await Promise.all([
-				getActiveUserSeries(days),
+				getActiveUsers(days),
 				getVolumeSeries(days),
 				getFeatureAdoption(),
 				getTopAuditActions(days),
@@ -411,13 +415,13 @@ export function createMcpServer() {
 		'activity',
 		{
 			title: 'Aktivität',
-			description: `Wie /aktivitaet: Änderungsprotokoll über alle Unternehmen (neueste zuerst, ${ACTIVITY_PAGE_SIZE} pro Seite) mit Vorher und Nachher, und fehlgeschlagene Logins der letzten 24 Stunden. Filter nach entityType und actorType (USER, SYSTEM, UNKNOWN).`,
+			description: `Wie /aktivitaet: Änderungsprotokoll über alle Unternehmen (neueste zuerst, ${ACTIVITY_PAGE_SIZE} pro Seite) mit Vorher und Nachher, und fehlgeschlagene Logins der letzten 24 Stunden. Filter nach entityType und actorType (USER, AGENT für Änderungen über Konta MCP, SYSTEM, UNKNOWN).`,
 			inputSchema: {
 				entity_type: z
 					.string()
 					.default('')
 					.describe('Leer = alle. Mögliche Werte stehen in entityTypes.'),
-				actor_type: z.enum(['', 'USER', 'SYSTEM', 'UNKNOWN']).default(''),
+				actor_type: z.enum(['', 'USER', 'AGENT', 'SYSTEM', 'UNKNOWN']).default(''),
 				page
 			},
 			annotations: READ_ONLY
@@ -610,7 +614,7 @@ export function createMcpServer() {
 		'run_sql',
 		{
 			title: 'SQL ausführen',
-			description: `Freie Lese-Abfrage (nur SELECT oder WITH, eine Anweisung) gegen die Konta-Datenbank (Postgres). Läuft in einer read-only-Verbindung mit 15 Sekunden Zeitlimit. Höchstens ${MAX_ROW_LIMIT} Zeilen. Spaltennamen sind camelCase und brauchen Anführungszeichen (u."createdAt"), Tabellennamen sind snake_case (users, companies, company_subscriptions, invoices, issued_invoices, company_audit_logs, …). Zeitstempel sind UTC ohne Zone; Wiener Tage per ("createdAt" AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Vienna')::date. Hashes und Secrets sind gesperrt.`,
+			description: `Freie Lese-Abfrage (nur SELECT oder WITH, eine Anweisung) gegen die Konta-Datenbank (Postgres). Läuft in einer read-only-Verbindung mit 15 Sekunden Zeitlimit. Höchstens ${MAX_ROW_LIMIT} Zeilen. Spaltennamen sind camelCase und brauchen Anführungszeichen (u."createdAt"), Tabellennamen sind snake_case (users, companies, company_memberships, company_subscriptions, invoices, issued_invoices, company_audit_logs, …). Zeitstempel sind UTC ohne Zone; Wiener Tage per ("createdAt" AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Vienna')::date. Hashes und Secrets sind gesperrt.`,
 			inputSchema: {
 				sql: z.string().min(1).max(20_000),
 				limit: z.number().int().min(1).max(MAX_ROW_LIMIT).default(DEFAULT_ROW_LIMIT)

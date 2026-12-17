@@ -5,7 +5,7 @@ import {
 	getFailedLogins
 } from '#lib/server/queries/activity.js';
 
-const ACTOR_TYPES = ['USER', 'SYSTEM', 'UNKNOWN'];
+const ACTOR_TYPES = ['USER', 'AGENT', 'SYSTEM', 'UNKNOWN'];
 
 /** @type {import('./$types').PageServerLoad} */
 export async function load({ url }) {

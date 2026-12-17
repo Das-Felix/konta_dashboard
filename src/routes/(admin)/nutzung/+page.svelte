@@ -5,11 +5,12 @@
 	import SegmentedLinks from '#lib/components/ui/SegmentedLinks.svelte';
 	import StatCard from '#lib/components/ui/StatCard.svelte';
 	import UserCell from '#lib/components/ui/UserCell.svelte';
+	import ActiveUsersCard from '#lib/components/dashboard/ActiveUsersCard.svelte';
 	import LineChart from '#lib/components/charts/LineChart.svelte';
-	import ColumnChart from '#lib/components/charts/ColumnChart.svelte';
 	import RankedBars from '#lib/components/charts/RankedBars.svelte';
 	import StackBar from '#lib/components/charts/StackBar.svelte';
 	import {
+		formatAverage,
 		formatDateTime,
 		formatDayLabel,
 		formatDayLong,
@@ -29,11 +30,6 @@
 		}))
 	);
 
-	const avgActive = $derived(
-		data.active.length
-			? data.active.reduce((sum, point) => sum + point.value, 0) / data.active.length
-			: 0
-	);
 	const receiptsTotal = $derived(data.volume.receipts.reduce((sum, point) => sum + point.value, 0));
 	const invoicesTotal = $derived(data.volume.invoices.reduce((sum, point) => sum + point.value, 0));
 	const ex = $derived(data.extraction);
@@ -64,29 +60,25 @@
 
 <PageHeader
 	title="Nutzung."
-	description="Welche Funktionen genutzt werden, wie viel durch Konta läuft und wo es hakt."
+	description="Wie viele Leute Konta verwenden, welche Funktionen genutzt werden, wie viel durch Konta läuft und wo es hakt."
 >
 	{#snippet actions()}
 		<SegmentedLinks label="Zeitraum" options={rangeOptions} value={String(data.range)} />
 	{/snippet}
 </PageHeader>
 
-<section class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-	<StatCard
-		label="Aktive Nutzer pro Tag"
-		value={formatNumber(avgActive)}
-		hint="Schnitt über {data.range} Tage"
-		series={data.active.map((point) => point.value)}
-	/>
+<ActiveUsersCard active={data.active} />
+
+<section class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
 	<StatCard
 		label="Belege erfasst"
 		value={formatNumber(receiptsTotal)}
-		hint="{formatNumber(receiptsTotal / data.range)} pro Tag"
+		hint="{formatAverage(receiptsTotal / data.range)} pro Tag"
 	/>
 	<StatCard
 		label="Rechnungen ausgestellt"
 		value={formatNumber(invoicesTotal)}
-		hint="{formatNumber(invoicesTotal / data.range)} pro Tag"
+		hint="{formatAverage(invoicesTotal / data.range)} pro Tag"
 	/>
 	<StatCard
 		label="Belegerkennung fehlgeschlagen"
@@ -96,16 +88,7 @@
 	/>
 </section>
 
-<section class="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-2">
-	<Card title="Aktive Nutzer pro Tag">
-		<ColumnChart
-			label="Aktive Nutzer pro Tag"
-			points={data.active.map((point) => ({ key: point.day, value: point.value }))}
-			formatKey={formatDayLabel}
-			formatKeyLong={formatDayLong}
-			highlightLast
-		/>
-	</Card>
+<section class="mt-4">
 	<Card title="Belege und Rechnungen pro Tag">
 		<LineChart
 			label="Belege und Rechnungen pro Tag"

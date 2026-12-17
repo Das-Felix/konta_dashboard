@@ -42,7 +42,9 @@
 		UVA_PERIOD_LABELS,
 		VAT_MODE_LABELS,
 		emailTypeLabel,
-		labelOf
+		labelOf,
+		membershipSummary,
+		permissionSummary
 	} from '#lib/labels.js';
 	import { monthlyRevenue } from '#lib/plans.js';
 
@@ -51,6 +53,7 @@
 
 	const u = $derived(data.user);
 	const c = $derived(data.counts);
+	const x = $derived(data.connections);
 	const name = $derived(`${u.firstName} ${u.lastName}`.trim());
 
 	const lastActive = $derived.by(() => {
@@ -191,24 +194,31 @@
 				</span>
 			</div>
 			<div class="mt-2.5 flex flex-wrap items-center gap-2">
-				<SubscriptionBadge status={u.status} plan={u.plan} showPlan />
-				<Badge tone="neutral">{labelOf(VAT_MODE_LABELS, u.vatMode)}</Badge>
+				{#if u.companyId}
+					<SubscriptionBadge status={u.status} plan={u.plan} showPlan />
+					<Badge tone="neutral">{labelOf(VAT_MODE_LABELS, u.vatMode)}</Badge>
+				{:else}
+					<Badge tone="neutral">Kein eigenes Unternehmen</Badge>
+				{/if}
 				{#if !u.emailVerifiedAt}<Badge tone="error">E-Mail nicht bestätigt</Badge>{/if}
-				{#if !u.onboardingCompletedAt}<Badge tone="neutral">Onboarding offen</Badge>{/if}
+				{#if u.companyId && !u.onboardingCompletedAt}<Badge tone="neutral">Onboarding offen</Badge
+					>{/if}
 				{#if u.twoFactorEnabled}
 					<Badge tone="soft"><ShieldCheck size={13} strokeWidth={2} /> 2FA</Badge>
 				{/if}
 				{#each u.featureFlags ?? [] as flag (flag)}
 					<Badge tone="ink">{labelOf(FEATURE_FLAG_LABELS, flag)}</Badge>
 				{/each}
-				{#if u.companyRole !== 'OWNER'}<Badge tone="neutral">Mitglied</Badge>{/if}
+				{#if data.memberships.length > 0}
+					<Badge tone="neutral">{membershipSummary(data.memberships.length)}</Badge>
+				{/if}
 			</div>
 		</div>
 	</div>
 	<div class="flex flex-wrap gap-2 lg:justify-end">
 		<Button variant="secondary" size="sm" icon={Mail} href="mailto:{u.email}">Mail schreiben</Button
 		>
-		{#if data.canManage}
+		{#if data.canManage && u.companyId}
 			<Button
 				variant="secondary"
 				size="sm"
@@ -304,61 +314,84 @@
 
 	<!-- Seitenspalte -->
 	<div class="flex min-w-0 flex-col gap-4">
-		<Card title="Abo">
-			<dl class="m-0 divide-y divide-ink-100">
-				<div class="flex items-center justify-between gap-4 pb-2">
-					<dt class="text-[13.5px] text-ink-500">Status</dt>
-					<dd class="m-0"><SubscriptionBadge status={u.status} /></dd>
-				</div>
-				{@render row('Tarif', labelOf(PLAN_LABELS, u.plan))}
-				{@render row('Abrechnung', labelOf(INTERVAL_LABELS, u.billingInterval))}
-				{#if u.status === 'ACTIVE' || u.status === 'PAST_DUE'}
-					{@render row('MRR netto', formatEuro(monthlyRevenue(u.plan, u.billingInterval)))}
-				{/if}
-				{@render row(
-					u.status === 'TRIALING' ? 'Test endet' : 'Test endete',
-					u.trialEndsAt
-						? u.status === 'TRIALING'
-							? `${formatDateShort(u.trialEndsAt)}, ${formatRelative(u.trialEndsAt)}`
-							: formatDateShort(u.trialEndsAt)
-						: null
-				)}
-				{#if u.currentPeriodEnd}{@render row(
-						'Periode endet',
-						formatDateShort(u.currentPeriodEnd)
-					)}{/if}
-				{#if u.cancelAtPeriodEnd}{@render row('Kündigung', 'zum Periodenende')}{/if}
-				{#if u.stripeCustomerId}{@render row('Stripe-Kunde', u.stripeCustomerId)}{/if}
-				{#if u.stripeSyncedAt}{@render row(
-						'Letzter Abgleich',
-						`${formatDateTime(u.stripeSyncedAt)} · ${u.lastSyncSource ?? ''}`
-					)}{/if}
-			</dl>
-		</Card>
+		{#if u.companyId}
+			<Card title="Abo">
+				<dl class="m-0 divide-y divide-ink-100">
+					<div class="flex items-center justify-between gap-4 pb-2">
+						<dt class="text-[13.5px] text-ink-500">Status</dt>
+						<dd class="m-0"><SubscriptionBadge status={u.status} /></dd>
+					</div>
+					{@render row('Tarif', labelOf(PLAN_LABELS, u.plan))}
+					{@render row('Abrechnung', labelOf(INTERVAL_LABELS, u.billingInterval))}
+					{#if u.status === 'ACTIVE' || u.status === 'PAST_DUE'}
+						{@render row('MRR netto', formatEuro(monthlyRevenue(u.plan, u.billingInterval)))}
+					{/if}
+					{@render row(
+						u.status === 'TRIALING' ? 'Test endet' : 'Test endete',
+						u.trialEndsAt
+							? u.status === 'TRIALING'
+								? `${formatDateShort(u.trialEndsAt)}, ${formatRelative(u.trialEndsAt)}`
+								: formatDateShort(u.trialEndsAt)
+							: u.status === 'TRIALING'
+								? 'noch nicht gestartet'
+								: null
+					)}
+					{#if u.currentPeriodEnd}{@render row(
+							'Periode endet',
+							formatDateShort(u.currentPeriodEnd)
+						)}{/if}
+					{#if u.cancelAtPeriodEnd}{@render row('Kündigung', 'zum Periodenende')}{/if}
+					{#if u.stripeCustomerId}{@render row('Stripe-Kunde', u.stripeCustomerId)}{/if}
+					{#if u.stripeSyncedAt}{@render row(
+							'Letzter Abgleich',
+							`${formatDateTime(u.stripeSyncedAt)} · ${u.lastSyncSource ?? ''}`
+						)}{/if}
+				</dl>
+			</Card>
+		{/if}
 
 		<Card title="Unternehmen">
-			<dl class="m-0 divide-y divide-ink-100">
-				{@render row('Name', u.companyName)}
-				{@render row(
-					'Adresse',
-					[u.street, [u.postalCode, u.city].filter(Boolean).join(' '), u.country]
-						.filter(Boolean)
-						.join(', ')
-				)}
-				{@render row('Steuerstatus', labelOf(VAT_MODE_LABELS, u.vatMode))}
-				{#if u.vatMode === 'REGELBESTEUERT'}
-					{@render row('UVA', labelOf(UVA_PERIOD_LABELS, u.uvaPeriod))}
-					{@render row('Besteuerung', u.uvaTaxPointMethod === 'SOLLBESTEUERUNG' ? 'Soll' : 'Ist')}
-				{/if}
-				{@render row('UID', u.vatId)}
-				{@render row('Steuernummer', u.taxNumber)}
-				{@render row('Geschäftsmail', u.companyEmail)}
-				{@render row('IBAN hinterlegt', u.iban ? 'ja' : 'nein')}
-				{@render row('Eigener Mailversand', c.smtp_configured ? 'eingerichtet' : 'nein')}
-				{@render row('Vorlagen', formatNumber(c.templates))}
-			</dl>
+			{#if u.companyId}
+				<dl class="m-0 divide-y divide-ink-100">
+					{@render row('Name', u.companyName)}
+					{@render row(
+						'Adresse',
+						[u.street, [u.postalCode, u.city].filter(Boolean).join(' '), u.country]
+							.filter(Boolean)
+							.join(', ')
+					)}
+					{@render row('Steuerstatus', labelOf(VAT_MODE_LABELS, u.vatMode))}
+					{#if u.vatMode === 'REGELBESTEUERT'}
+						{@render row('UVA', labelOf(UVA_PERIOD_LABELS, u.uvaPeriod))}
+						{@render row('Besteuerung', u.uvaTaxPointMethod === 'SOLLBESTEUERUNG' ? 'Soll' : 'Ist')}
+					{/if}
+					{@render row('UID', u.vatId)}
+					{@render row('Steuernummer', u.taxNumber)}
+					{@render row('Geschäftsmail', u.companyEmail)}
+					{@render row('IBAN hinterlegt', u.iban ? 'ja' : 'nein')}
+					{@render row('Eigener Mailversand', c.smtp_configured ? 'eingerichtet' : 'nein')}
+					{@render row('Vorlagen', formatNumber(c.templates))}
+					{@render row('Bankkonten', formatNumber(x.bank_accounts))}
+					{@render row(
+						'Belegimport',
+						x.mail_imports > 0
+							? x.mail_imports_failing > 0
+								? `verbunden, ${formatNumber(x.mail_imports_failing)} mit Fehler`
+								: 'verbunden'
+							: 'nein'
+					)}
+					{@render row(
+						'Konta MCP',
+						x.mcp_connections > 0
+							? `verbunden${x.mcp_last_used ? `, zuletzt ${formatRelative(x.mcp_last_used)}` : ''}`
+							: 'nein'
+					)}
+				</dl>
+			{:else}
+				<p class="m-0 text-[14px] text-ink-500">Kein eigenes Unternehmen.</p>
+			{/if}
 			{#if data.teammates.length > 0}
-				<p class="text-label m-0 mt-5 mb-2 text-ink-500">Weitere Nutzer im Unternehmen</p>
+				<p class="text-label m-0 mt-5 mb-2 text-ink-500">Weitere Personen im Unternehmen</p>
 				<ul class="m-0 flex list-none flex-col gap-2 p-0">
 					{#each data.teammates as mate (mate.id)}
 						<li>
@@ -366,8 +399,53 @@
 								id={mate.id}
 								firstName={mate.firstName}
 								lastName={mate.lastName}
-								secondary={mate.email}
+								secondary="{permissionSummary(mate.permissions)} · {mate.email}"
 							/>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+			{#if data.invitations.length > 0}
+				<p class="text-label m-0 mt-5 mb-2 text-ink-500">Offene Einladungen</p>
+				<ul class="m-0 flex list-none flex-col gap-2 p-0">
+					{#each data.invitations as invitation (invitation.id)}
+						<li class="flex items-center justify-between gap-3">
+							<span class="min-w-0">
+								<span class="block truncate text-[14px] font-semibold text-ink"
+									>{invitation.email}</span
+								>
+								<span class="block truncate text-[12.5px] text-ink-500"
+									>{permissionSummary(invitation.permissions)}</span
+								>
+							</span>
+							<Badge tone="neutral"
+								>{invitation.expired
+									? 'Abgelaufen'
+									: `Gültig bis ${formatDateShort(invitation.expiresAt)}`}</Badge
+							>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+			{#if data.memberships.length > 0}
+				<p class="text-label m-0 mt-5 mb-2 text-ink-500">Weitere Unternehmen</p>
+				<ul class="m-0 flex list-none flex-col gap-2 p-0">
+					{#each data.memberships as membership (membership.companyId)}
+						<li class="flex items-center justify-between gap-3">
+							{#if membership.ownerId}
+								<UserCell
+									id={membership.ownerId}
+									firstName={membership.ownerFirstName}
+									lastName={membership.ownerLastName}
+									secondary="{membership.companyName ?? 'Ohne Firmennamen'} · {permissionSummary(
+										membership.permissions
+									)}"
+								/>
+							{:else}
+								<span class="min-w-0 truncate text-[14px] text-ink"
+									>{membership.companyName ?? 'Ohne Firmennamen'} (ohne Inhaber)</span
+								>
+							{/if}
 						</li>
 					{/each}
 				</ul>
@@ -375,24 +453,28 @@
 		</Card>
 
 		<Card title="Onboarding und Umfrage">
-			<ol class="m-0 mb-4 flex list-none gap-1 p-0" aria-label="Onboarding-Fortschritt">
-				{#each ONBOARDING_STEPS as step, index (step)}
-					<li
-						class="h-1.5 flex-1 rounded-full {index < onboardingIndex
-							? 'bg-ink'
-							: index === onboardingIndex
-								? 'bg-violet-300'
-								: 'bg-ink-100'}"
-						title={ONBOARDING_STEP_LABELS[step]}
-					></li>
-				{/each}
-			</ol>
+			{#if u.companyId}
+				<ol class="m-0 mb-4 flex list-none gap-1 p-0" aria-label="Onboarding-Fortschritt">
+					{#each ONBOARDING_STEPS as step, index (step)}
+						<li
+							class="h-1.5 flex-1 rounded-full {index < onboardingIndex
+								? 'bg-ink'
+								: index === onboardingIndex
+									? 'bg-violet-300'
+									: 'bg-ink-100'}"
+							title={ONBOARDING_STEP_LABELS[step]}
+						></li>
+					{/each}
+				</ol>
+			{/if}
 			<dl class="m-0 divide-y divide-ink-100">
 				{@render row(
 					'Status',
-					u.onboardingCompletedAt
-						? `Fertig am ${formatDateShort(u.onboardingCompletedAt)}`
-						: `Hängt bei: ${labelOf(ONBOARDING_STEP_LABELS, u.onboardingStep, 'Start')}`
+					!u.companyId
+						? 'Kein eigenes Unternehmen'
+						: u.onboardingCompletedAt
+							? `Fertig am ${formatDateShort(u.onboardingCompletedAt)}`
+							: `Hängt bei: ${labelOf(ONBOARDING_STEP_LABELS, u.onboardingStep, 'Start')}`
 				)}
 				{@render row(
 					'E-Mail bestätigt',

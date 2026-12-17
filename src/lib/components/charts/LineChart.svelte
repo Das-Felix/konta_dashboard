@@ -182,22 +182,26 @@
 
 			{#if active !== null}
 				<div
-					class="pointer-events-none absolute top-0 z-10 min-w-[150px] rounded-md bg-ink px-3 py-2 text-[12.5px] text-paper shadow-pop"
+					class="pointer-events-none absolute top-0 z-10 min-w-[150px] rounded-lg border border-ink-200 bg-white px-3 py-2 text-xs text-ink-500 shadow-dropdown"
 					style="left: {layout.x(active) > width / 2
 						? layout.x(active) - 166
 						: layout.x(active) + 16}px"
 				>
-					<p class="m-0 mb-1 text-ink-muted">{(formatKeyLong ?? formatKey)(keys[active])}</p>
+					<p class="m-0 mb-1.5 text-[13px] leading-none font-semibold text-ink">
+						{(formatKeyLong ?? formatKey)(keys[active])}
+					</p>
 					{#each series as entry (entry.key)}
 						<p class="m-0 flex items-center justify-between gap-4">
 							<span class="flex items-center gap-1.5">
 								<span
-									class="inline-block size-2 rounded-full"
+									class="inline-block size-2 rounded-[2px]"
 									style="background: {SERIES_COLORS[entry.color]}"
 								></span>
 								{entry.label}
 							</span>
-							<span class="tnum font-semibold">{formatValue(entry.values[active] ?? 0)}</span>
+							<span class="tnum font-semibold text-ink"
+								>{formatValue(entry.values[active] ?? 0)}</span
+							>
 						</p>
 					{/each}
 				</div>

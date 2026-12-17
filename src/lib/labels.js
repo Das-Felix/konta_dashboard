@@ -21,13 +21,37 @@
 export const ENTITY_TYPE_LABELS = {
 	invoice: 'Beleg / Rechnung',
 	issued_invoice: 'Ausgangsrechnung',
+	offer: 'Angebot',
+	dunning: 'Mahnung',
+	recurring_invoice: 'Dauerrechnung',
+	contact: 'Kontakt',
+	contact_person: 'Ansprechperson',
+	product: 'Produkt',
+	unit: 'Einheit',
+	textTemplate: 'Textvorlage',
 	asset: 'Anlage',
 	mileage_trip: 'Fahrt',
 	vehicle: 'Fahrzeug',
 	company: 'Unternehmen',
 	subscription: 'Abo',
-	recurring_invoice: 'Dauerrechnung',
-	number_series: 'Nummernkreis'
+	bank_account: 'Bankkonto',
+	bank_import: 'Kontoauszug',
+	bank_transaction: 'Bankumsatz',
+	dunning_stage: 'Mahnstufe',
+	number_series: 'Nummernkreis',
+	document_defaults: 'Standardwerte',
+	notification_settings: 'Benachrichtigungen',
+	custom_category: 'Kategorie',
+	custom_category_group: 'Kategoriegruppe',
+	position: 'Position',
+	position_area: 'Positionsbereich',
+	membership: 'Team',
+	invitation: 'Einladung',
+	// Vorlagen und Medien protokolliert die App mit Modellnamen und Aktionen
+	// in Großbuchstaben.
+	DocumentTemplate: 'Vorlage',
+	MediaImage: 'Bild',
+	MediaFontFamily: 'Schrift'
 };
 
 /** @type {Record<string, string>} */
@@ -53,8 +77,63 @@ export const ACTION_LABELS = {
 	end: 'Beendet',
 	run: 'Lauf ausgeführt',
 	run_failed: 'Lauf fehlgeschlagen',
-	run_retry: 'Lauf wiederholt'
+	run_retry: 'Lauf wiederholt',
+	auto_pause: 'Automatisch pausiert',
+	import: 'Importiert',
+	match: 'Zugeordnet',
+	unmatch: 'Zuordnung gelöst',
+	ignore: 'Ohne Beleg markiert',
+	unignore: 'Markierung aufgehoben',
+	export: 'Exportiert',
+	reset: 'Zurückgesetzt',
+	setDefault: 'Als Standard gesetzt',
+	remove: 'Entfernt',
+	leave: 'Verlassen',
+	// Ältere Einträge, aus der Zeit der Rollen Mitglied und Steuerberatung.
+	role_change: 'Rolle geändert',
+	permissions_change: 'Berechtigungen geändert',
+	invite: 'Eingeladen',
+	resend: 'Erneut gesendet',
+	revoke: 'Zurückgezogen',
+	draft: 'Auf Entwurf gesetzt',
+	send: 'Versendet',
+	accept: 'Angenommen',
+	reject: 'Abgelehnt',
+	expire: 'Abgelaufen',
+	settle: 'Erledigt',
+	cancel: 'Storniert',
+	CREATE: 'Erstellt',
+	UPDATE: 'Geändert',
+	ACTIVATE: 'Aktiviert',
+	DELETE: 'Gelöscht'
 };
+
+/**
+ * Auslöser eines Eintrags im Änderungsprotokoll (`AuditActorType`).
+ *
+ * @type {Record<string, string>}
+ */
+export const ACTOR_TYPE_LABELS = {
+	USER: 'Nutzer',
+	AGENT: 'Konta MCP',
+	SYSTEM: 'System',
+	UNKNOWN: 'Unbekannt'
+};
+
+/**
+ * Wer einen Eintrag ausgelöst hat, wie `auditActor()` in der App: zuerst der
+ * Name beim Schreiben, damit ein gelöschter Login genannt bleibt, sonst der
+ * Name des Logins heute. Änderungen über Konta MCP tragen zusätzlich `via`.
+ *
+ * @param {{ actorType: string, actorName?: string | null, name?: string | null }} entry
+ * @returns {{ name: string, via: string | null }}
+ */
+export function auditActor({ actorType, actorName, name }) {
+	return {
+		name: actorName || name?.trim() || (actorType === 'SYSTEM' ? 'System' : 'Unbekannt'),
+		via: actorType === 'AGENT' ? 'über Konta MCP' : null
+	};
+}
 
 /**
  * @param {string} value
@@ -115,7 +194,9 @@ export const VAT_MODE_LABELS = {
 export const FEATURE_FLAG_LABELS = {
 	BANKING: 'Banking',
 	EXTRACTION_SETTINGS: 'Belegerkennung-Einstellungen',
-	ACCOUNT_ARCHIVE: 'Kontosicherung'
+	ACCOUNT_ARCHIVE: 'Kontosicherung',
+	MCP: 'Konta MCP',
+	CHART_OF_ACCOUNTS: 'Positionen und Kontenplan'
 };
 
 /** @type {Record<string, string>} */
@@ -142,6 +223,7 @@ export const CURRENT_TOOL_LABELS = {
 	SEVDESK: 'sevdesk',
 	EVERBILL: 'everbill',
 	LEXOFFICE: 'Lexware Office',
+	KALKUEL: 'Kalkül',
 	EXCEL: 'Tabellenkalkulation',
 	PAPER_WORD_NOTES: 'Papier, Word oder Notizen',
 	KEINS: 'Startet gerade',
@@ -153,6 +235,39 @@ export const CURRENT_TOOL_LABELS = {
 	FINANZONLINE: 'Direkt in FinanzOnline',
 	SONSTIGES: 'Etwas anderes'
 };
+
+/**
+ * Berechtigungen eines Mitglieds (`company_memberships.permissions`, gleiche
+ * Werte auch auf `company_invitations`). Ohne Eintrag darf es nur ansehen.
+ *
+ * @type {Record<string, string>}
+ */
+export const PERMISSION_LABELS = {
+	'bookkeeping.write': 'Buchhaltung',
+	'documents.write': 'Rechnungen und Angebote',
+	'settings.business': 'Dokument-Einstellungen',
+	'notifications.receive': 'Benachrichtigungen'
+};
+
+/**
+ * @param {string[] | null | undefined} permissions
+ * @returns {string} z. B. „Buchhaltung, Benachrichtigungen“
+ */
+export function permissionSummary(permissions) {
+	if (!permissions || permissions.length === 0) return 'Nur ansehen';
+	return permissions.map((permission) => labelOf(PERMISSION_LABELS, permission)).join(', ');
+}
+
+/**
+ * Kurzfassung der Mitgliedschaften in fremden Unternehmen, z. B. „Mitglied in
+ * 2 Unternehmen“. Leer ohne.
+ *
+ * @param {number} count
+ * @returns {string}
+ */
+export function membershipSummary(count) {
+	return count > 0 ? `Mitglied in ${count} Unternehmen` : '';
+}
 
 /** Reihenfolge des Onboarding-Wizards (Passwort ist Schritt 0). */
 export const ONBOARDING_STEPS = [
@@ -202,7 +317,8 @@ export const NOTIFICATION_CATEGORY_LABELS = {
 	ERROR: 'Fehler',
 	TAX_DEADLINE: 'Steuerfrist',
 	PAYMENT_DUE: 'Zahlung fällig',
-	OFFER: 'Angebot'
+	OFFER: 'Angebot',
+	MAIL_IMPORT: 'Belegimport'
 };
 
 /**
@@ -222,10 +338,19 @@ export const EMAIL_TYPES = {
 	trial_expired: { label: 'Test abgelaufen', group: 'Testzeitraum' },
 	trial_winback: { label: 'Rückholung nach Test', group: 'Testzeitraum' },
 	security_password_changed: { label: 'Passwort geändert', group: 'Sicherheit' },
+	security_password_reset: { label: 'Passwort zurückgesetzt', group: 'Sicherheit' },
+	security_2fa_enabled: { label: '2FA aktiviert', group: 'Sicherheit' },
 	security_2fa_disabled: { label: '2FA deaktiviert', group: 'Sicherheit' },
+	security_backup_code_used: { label: 'Backup-Code verwendet', group: 'Sicherheit' },
 	security_email_changed: { label: 'E-Mail geändert', group: 'Sicherheit' },
+	security_mcp_connected: { label: 'Konta MCP verbunden', group: 'Sicherheit' },
+	security_mcp_disconnected: { label: 'Konta MCP getrennt', group: 'Sicherheit' },
+	security_account_deleted: { label: 'Konto gelöscht', group: 'Sicherheit' },
 	email_verification: { label: 'Bestätigungscode', group: 'Konto' },
+	password_reset: { label: 'Passwort vergessen', group: 'Konto' },
 	account_reset: { label: 'Konto zurücksetzen', group: 'Konto' },
+	invitation: { label: 'Einladung ins Unternehmen', group: 'Team' },
+	company_deleted: { label: 'Unternehmen gelöscht', group: 'Team' },
 	support_request: { label: 'Supportanfrage (an uns)', group: 'Support' },
 	support_request_confirmation: { label: 'Supportanfrage bestätigt', group: 'Support' },
 	notification: { label: 'Benachrichtigung', group: 'Benachrichtigung' },
@@ -266,6 +391,7 @@ export const EVENT_CATALOG = {
 	two_factor_disabled: { label: '2FA deaktiviert', group: 'Konto' },
 	account_deleted: { label: 'Konto gelöscht', group: 'Konto' },
 	account_reset: { label: 'Konto zurückgesetzt', group: 'Konto' },
+	company_deleted: { label: 'Unternehmen gelöscht', group: 'Konto' },
 	onboarding_step_completed: { label: 'Onboarding-Schritt erledigt', group: 'Onboarding' },
 	onboarding_uid_lookup: { label: 'UID abgefragt', group: 'Onboarding' },
 	onboarding_completed: { label: 'Onboarding abgeschlossen', group: 'Onboarding' },
@@ -277,6 +403,7 @@ export const EVENT_CATALOG = {
 	receipt_skipped: { label: 'Beleg übersprungen', group: 'Belege' },
 	receipt_rescanned: { label: 'Beleg neu erkannt', group: 'Belege' },
 	receipt_contact_unlinked: { label: 'Kontakt vom Beleg getrennt', group: 'Belege' },
+	mail_import_connect: { label: 'Belegimport verbunden', group: 'Belege' },
 	extraction_completed: { label: 'Belegerkennung fertig', group: 'Belege' },
 	extraction_failed: { label: 'Belegerkennung fehlgeschlagen', group: 'Belege' },
 	contact_suggestion_resolved: { label: 'Kontaktvorschlag entschieden', group: 'Belege' },
@@ -289,6 +416,7 @@ export const EVENT_CATALOG = {
 	invoice_email_sent: { label: 'Rechnung per Mail versendet', group: 'Rechnungen' },
 	invoice_pdf_downloaded: { label: 'Rechnungs-PDF geladen', group: 'Rechnungen' },
 	invoice_einvoice_exported: { label: 'E-Rechnung exportiert', group: 'Rechnungen' },
+	einvoice_viewer_used: { label: 'E-Rechnung angesehen', group: 'Rechnungen' },
 	offer_created: { label: 'Angebot angelegt', group: 'Angebote' },
 	offer_status_changed: { label: 'Angebotsstatus geändert', group: 'Angebote' },
 	offer_email_sent: { label: 'Angebot per Mail versendet', group: 'Angebote' },

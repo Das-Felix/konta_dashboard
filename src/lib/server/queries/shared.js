@@ -10,6 +10,9 @@ import { VIENNA_TODAY, query, viennaDate } from '#lib/server/db.js';
  * `lastActiveAt` hält nur den letzten Zeitpunkt), daher zusätzlich
  * Änderungsprotokoll und erfolgreiche Logins.
  *
+ * Wer nur gelesen hat, fehlt an früheren Tagen trotzdem. Für DAU, WAU und MAU
+ * deshalb `active-users.js` verwenden, das OpenPanel dazunimmt.
+ *
  * Liefert eine Unterabfrage mit den Spalten `"userId"` und `at`.
  */
 export const ACTIVITY_SOURCE = `(
@@ -68,15 +71,62 @@ export function payingSql(alias) {
 }
 
 /**
+ * Testphase vorbei, ohne Abo. Die App lässt solche Abos auf `TRIALING`
+ * stehen und rechnet mit `trialEndsAt`; `TRIAL_EXPIRED` setzt sie nur, wenn
+ * ein Login schon einmal getestet hat. Nie NULL.
+ *
+ * @param {string} alias Alias von `company_subscriptions`
+ * @returns {string}
+ */
+export function trialExpiredSql(alias) {
+	return `(${alias}.status = 'TRIAL_EXPIRED' OR (${alias}.status = 'TRIALING' AND coalesce(${alias}."trialEndsAt" <= now() AT TIME ZONE 'UTC', FALSE)))`;
+}
+
+/**
+ * Im Test: läuft noch oder hat noch nicht begonnen (Onboarding offen, dann
+ * ist `trialEndsAt` leer).
+ *
+ * @param {string} alias Alias von `company_subscriptions`
+ * @returns {string}
+ */
+export function trialingSql(alias) {
+	return `(${alias}.status = 'TRIALING' AND NOT ${trialExpiredSql(alias)})`;
+}
+
+/**
  * Abo-Status für die Anzeige: wie in der App, dazu `COMPED` für
- * Freischaltungen.
+ * Freischaltungen und `TRIAL_EXPIRED` für jeden beendeten Test.
  *
  * @param {string} alias Alias von `company_subscriptions`
  * @returns {string}
  */
 export function statusSql(alias) {
-	return `CASE WHEN ${compedSql(alias)} THEN 'COMPED' ELSE ${alias}.status::text END`;
+	return `CASE WHEN ${compedSql(alias)} THEN 'COMPED' WHEN ${trialExpiredSql(alias)} THEN 'TRIAL_EXPIRED' ELSE ${alias}.status::text END`;
 }
+
+/**
+ * Ein Login gehört über `company_memberships` zu Unternehmen: als Inhaber
+ * (OWNER, höchstens eines) oder als Mitglied (MEMBER) mit einzelnen
+ * Berechtigungen in beliebig vielen. Jedes Unternehmen hat genau einen
+ * Inhaber.
+ *
+ * Inhaber `u` zum Unternehmen `c`. Unternehmen ohne Inhaber fallen heraus.
+ */
+export const OWNER_OF_COMPANY = `JOIN company_memberships om ON om."companyId" = c.id AND om.role = 'OWNER'
+	JOIN users u ON u.id = om."userId"`;
+
+/**
+ * Eigenes Unternehmen `c` zum Login `u`, sonst lauter NULL (eingeladene
+ * Logins ohne eigenes Unternehmen).
+ */
+export const OWNED_COMPANY = `LEFT JOIN company_memberships om ON om."userId" = u.id AND om.role = 'OWNER'
+	LEFT JOIN companies c ON c.id = om."companyId"`;
+
+/**
+ * Anzahl fremder Unternehmen des Logins `u`, als Spalte `"otherCompanies"`.
+ */
+export const OTHER_COMPANIES = `(SELECT count(*) FROM company_memberships m
+	WHERE m."userId" = u.id AND m.role <> 'OWNER') AS "otherCompanies"`;
 
 /**
  * @typedef {Object} DayPoint

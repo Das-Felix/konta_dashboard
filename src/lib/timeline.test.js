@@ -112,6 +112,50 @@ describe('timeline', () => {
 		expect(items[2].tone).toBe('error');
 	});
 
+	it('nennt fremde Unternehmen und gelöschte Personen im Protokoll', () => {
+		const items = buildTimeline({
+			user: {
+				createdAt: new Date('2026-10-01T08:00:00Z'),
+				emailVerifiedAt: null,
+				companyId: 'own',
+				onboardingCompletedAt: null
+			},
+			audit: [
+				{
+					id: 'own-entry',
+					createdAt: new Date('2026-10-05T09:00:00Z'),
+					entityType: 'invoice',
+					action: 'create',
+					userId: null,
+					actorName: 'Eva Berger',
+					actorType: 'USER',
+					companyId: 'own',
+					companyName: 'Eigene Firma'
+				},
+				{
+					id: 'client-entry',
+					createdAt: new Date('2026-10-04T09:00:00Z'),
+					entityType: 'invoice',
+					action: 'confirm',
+					userId: 'u1',
+					actorFirstName: 'Anna',
+					actorLastName: 'Gruber',
+					actorType: 'USER',
+					companyId: 'client',
+					companyName: 'Tischlerei Holz'
+				}
+			]
+		});
+		const byId = new Map(items.map((item) => [item.id, item.meta]));
+		expect(byId.get('protokoll-own-entry')).toEqual(['Beleg / Rechnung', 'Erstellt', 'Eva Berger']);
+		expect(byId.get('protokoll-client-entry')).toEqual([
+			'Beleg / Rechnung',
+			'Bestätigt',
+			'Anna Gruber',
+			'Tischlerei Holz'
+		]);
+	});
+
 	it('gruppiert nach Tag', () => {
 		const items = buildTimeline({
 			user: {

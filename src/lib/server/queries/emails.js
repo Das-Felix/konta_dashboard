@@ -137,7 +137,7 @@ export async function getEmailTypeOptions() {
  * @property {string | null} userId
  * @property {string | null} firstName
  * @property {string | null} lastName
- * @property {string | null} companyName
+ * @property {string | null} companyName Unternehmen der Mail, bei Mails ohne (Sicherheit) das eigene des Nutzers.
  * @property {boolean} stale
  */
 
@@ -165,7 +165,8 @@ export async function listEmailLogs({ search, status, type, page }) {
 	}
 	const from = `FROM email_logs l
 		LEFT JOIN users u ON u.id = l."userId"
-		LEFT JOIN companies c ON c.id = u."companyId"
+		LEFT JOIN company_memberships om ON om."userId" = u.id AND om.role = 'OWNER'
+		LEFT JOIN companies c ON c.id = coalesce(l."companyId", om."companyId")
 		WHERE ${where.join(' AND ')}`;
 
 	const [rows, count] = await Promise.all([

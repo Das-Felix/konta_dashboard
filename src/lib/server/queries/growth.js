@@ -4,10 +4,19 @@
 
 import { query, viennaDayStart } from '#lib/server/db.js';
 import { ONBOARDING_STEPS } from '#lib/labels.js';
+import { OWNER_OF_COMPANY } from './shared.js';
 
 /**
- * Registrierungen pro Kalenderwoche (Montag als Wochenbeginn), die letzten
- * `weeks` Wochen.
+ * Unternehmen `c` aus den letzten `$1` Tagen mit Inhaber `u` und
+ * seiner Onboarding-Umfrage `sv`.
+ */
+const NEW_COMPANIES = `companies c ${OWNER_OF_COMPANY}
+	LEFT JOIN onboarding_surveys sv ON sv."userId" = u.id
+	WHERE c."createdAt" >= ${viennaDayStart(0)} - ($1::int - 1) * interval '1 day'`;
+
+/**
+ * Registrierungen (neue Logins, auch eingeladene) pro Kalenderwoche (Montag
+ * als Wochenbeginn), die letzten `weeks` Wochen.
  *
  * @param {number} weeks
  * @returns {Promise<{ week: string, value: number }[]>}
@@ -33,8 +42,9 @@ export async function getWeeklySignups(weeks = 16) {
 }
 
 /**
- * Verteilung einer Umfrage-Spalte, optional auf die letzten `days` Tage
- * beschränkt.
+ * Verteilung einer Umfrage-Spalte über die Inhaber der Unternehmen aus den
+ * letzten `days` Tagen. Die Umfrage gehört zum Onboarding, eingeladene
+ * Logins füllen sie nie aus.
  *
  * @param {'leadSource' | 'currentTool'} column
  * @param {number} days
@@ -43,8 +53,7 @@ export async function getWeeklySignups(weeks = 16) {
 export async function getSurveyDistribution(column, days) {
 	const rows = await query(
 		`SELECT coalesce(sv."${column}", 'UNBEKANNT') AS key, count(*) AS value
-		FROM users u LEFT JOIN onboarding_surveys sv ON sv."userId" = u.id
-		WHERE u."createdAt" >= ${viennaDayStart(0)} - ($1::int - 1) * interval '1 day'
+		FROM ${NEW_COMPANIES}
 		GROUP BY 1 ORDER BY 2 DESC`,
 		[days]
 	);
@@ -52,13 +61,14 @@ export async function getSurveyDistribution(column, days) {
 }
 
 /**
+ * Steuerberatung laut Umfrage, wie `getSurveyDistribution`.
+ *
  * @param {number} days
  */
 export async function getTaxAdvisorSplit(days) {
 	const rows = await query(
 		`SELECT sv."hasTaxAdvisor" AS key, count(*) AS value
-		FROM users u LEFT JOIN onboarding_surveys sv ON sv."userId" = u.id
-		WHERE u."createdAt" >= ${viennaDayStart(0)} - ($1::int - 1) * interval '1 day'
+		FROM ${NEW_COMPANIES}
 		GROUP BY 1`,
 		[days]
 	);
@@ -69,16 +79,18 @@ export async function getTaxAdvisorSplit(days) {
 }
 
 /**
- * Wo das Onboarding hängen bleibt: offene Konten nach zuletzt erreichtem
- * Schritt.
+ * Wo das Onboarding hängen bleibt: Unternehmen mit Inhaber und offenem
+ * Onboarding nach zuletzt erreichtem Schritt. Eingeladene Logins ohne eigenes
+ * Unternehmen haben kein Onboarding.
  *
  * @returns {Promise<{ step: string, value: number, stale: number }[]>}
  */
 export async function getOnboardingDropoff() {
 	const rows = await query(
-		`SELECT coalesce("onboardingStep", 'steuerstatus') AS step, count(*) AS value,
-			count(*) FILTER (WHERE "createdAt" < now() AT TIME ZONE 'UTC' - interval '2 days') AS stale
-		FROM users WHERE "onboardingCompletedAt" IS NULL
+		`SELECT coalesce(c."onboardingStep", 'steuerstatus') AS step, count(*) AS value,
+			count(*) FILTER (WHERE c."createdAt" < now() AT TIME ZONE 'UTC' - interval '2 days') AS stale
+		FROM companies c ${OWNER_OF_COMPANY}
+		WHERE c."onboardingCompletedAt" IS NULL
 		GROUP BY 1`
 	);
 	const byStep = new Map(rows.map((row) => [row.step, row]));
@@ -90,15 +102,14 @@ export async function getOnboardingDropoff() {
 }
 
 /**
- * Steuerstatus der Konten im Zeitraum.
+ * Steuerstatus der Unternehmen aus dem Zeitraum.
  *
  * @param {number} days
  */
 export async function getVatModeSplit(days) {
 	const rows = await query(
 		`SELECT c."vatMode" AS key, count(*) AS value
-		FROM users u JOIN companies c ON c.id = u."companyId"
-		WHERE u."createdAt" >= ${viennaDayStart(0)} - ($1::int - 1) * interval '1 day'
+		FROM ${NEW_COMPANIES}
 		GROUP BY 1 ORDER BY 2 DESC`,
 		[days]
 	);
@@ -106,7 +117,7 @@ export async function getVatModeSplit(days) {
 }
 
 /**
- * Wöchentliche Kohorten: Anteil der Konten, die in Woche n nach der
+ * Wöchentliche Kohorten: Anteil der Logins, die in Woche n nach der
  * Registrierung noch aktiv waren (Änderungsprotokoll oder Login).
  *
  * @param {number} weeks

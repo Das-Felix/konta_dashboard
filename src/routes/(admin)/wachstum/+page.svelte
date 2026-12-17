@@ -38,6 +38,8 @@
 	const lastWeek = $derived(data.weekly[data.weekly.length - 1]?.value ?? 0);
 	const prevWeek = $derived(data.weekly[data.weekly.length - 2]?.value ?? 0);
 	const total = $derived(data.daily.reduce((sum, point) => sum + point.value, 0));
+	/** Neue Unternehmen: Basis für Quoten, eingeladene Logins haben kein Onboarding. */
+	const companies = $derived(data.funnel.find((step) => step.key === 'registered')?.value ?? 0);
 	const onboarded = $derived(data.funnel.find((step) => step.key === 'onboarded')?.value ?? 0);
 	const paying = $derived(data.funnel.find((step) => step.key === 'paying')?.value ?? 0);
 	const stuck = $derived(data.dropoff.reduce((sum, step) => sum + step.value, 0));
@@ -86,13 +88,13 @@
 	/>
 	<StatCard
 		label="Onboarding-Quote"
-		value={formatPercent(total ? onboarded / total : null)}
-		hint="{formatNumber(stuck)} Konten hängen gerade im Onboarding"
+		value={formatPercent(companies ? onboarded / companies : null)}
+		hint="{formatNumber(stuck)} Unternehmen hängen gerade im Onboarding"
 	/>
 	<StatCard
 		label="Zahlend aus Zeitraum"
-		value={formatPercent(total ? paying / total : null)}
-		hint="{formatNumber(paying)} von {formatNumber(total)} Konten"
+		value={formatPercent(companies ? paying / companies : null)}
+		hint="{formatNumber(paying)} von {formatNumber(companies)} Unternehmen"
 	/>
 </section>
 
@@ -175,7 +177,7 @@
 <section class="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-3">
 	<Card title="Hängt im Onboarding">
 		<p class="m-0 mb-4 text-[13.5px] text-ink-500">
-			Offene Konten nach zuletzt erreichtem Schritt. In Klammern: seit mehr als zwei Tagen.
+			Unternehmen nach zuletzt erreichtem Schritt. „Älter“ heißt: seit mehr als zwei Tagen offen.
 		</p>
 		<RankedBars
 			showShare={false}

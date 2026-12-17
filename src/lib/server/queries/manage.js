@@ -4,15 +4,7 @@
  */
 
 import { query, queryOne } from '#lib/server/db.js';
-import { compedSql, statusSql } from './shared.js';
-
-/**
- * Erster Nutzer eines Unternehmens (der Inhaber), als Lateral-Join `u`.
- */
-const OWNER = `JOIN LATERAL (
-	SELECT id, "firstName", "lastName", email FROM users
-	WHERE "companyId" = c.id ORDER BY "createdAt" LIMIT 1
-) u ON TRUE`;
+import { OWNER_OF_COMPANY, compedSql, statusSql } from './shared.js';
 
 /**
  * @typedef {Object} ManagedCompanyRow
@@ -51,7 +43,7 @@ export function listManagedCompanies() {
 	return query(
 		`SELECT ${COLUMNS}
 		FROM companies c
-		${OWNER}
+		${OWNER_OF_COMPANY}
 		LEFT JOIN company_subscriptions s ON s."companyId" = c.id
 		WHERE cardinality(c."featureFlags") > 0 OR ${compedSql('s')}
 		ORDER BY lower(coalesce(c."companyName", u."lastName"))`
@@ -68,13 +60,17 @@ export function searchCompanies(search) {
 	const term = search.trim();
 	const like = `%${term.replace(/[%_\\]/g, (char) => `\\${char}`)}%`;
 	return query(
-		`SELECT DISTINCT ON (c.id) ${COLUMNS}
+		`SELECT ${COLUMNS}
 		FROM companies c
-		${OWNER}
-		JOIN users m ON m."companyId" = c.id
+		${OWNER_OF_COMPANY}
 		LEFT JOIN company_subscriptions s ON s."companyId" = c.id
-		WHERE m.email ILIKE $1 OR m."firstName" || ' ' || m."lastName" ILIKE $1
-			OR c."companyName" ILIKE $1 OR m.id = $2 OR c.id = $2
+		WHERE c."companyName" ILIKE $1 OR c.id = $2
+			OR EXISTS (
+				SELECT 1 FROM company_memberships mm JOIN users m ON m.id = mm."userId"
+				WHERE mm."companyId" = c.id AND (
+					m.email ILIKE $1 OR m."firstName" || ' ' || m."lastName" ILIKE $1 OR m.id = $2
+				)
+			)
 		ORDER BY c.id
 		LIMIT 10`,
 		[like, term]
@@ -103,7 +99,7 @@ export function getManageCompany(companyId) {
 		`SELECT ${COLUMNS}, s.status::text AS "rawStatus", s."lastSyncSource",
 			s."stripeSubscriptionId", s."trialEndsAt", s."billingInterval"
 		FROM companies c
-		${OWNER}
+		${OWNER_OF_COMPANY}
 		LEFT JOIN company_subscriptions s ON s."companyId" = c.id
 		WHERE c.id = $1`,
 		[companyId]
